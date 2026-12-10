@@ -12,10 +12,23 @@
 #pragma once
 #include <ntddk.h>
 
-/* ---- registers (names and offsets as in Linux panfrost_regs.h) ---- */
-#define PMU_PA                  0x27380000ULL
-#define PMU_ACK0                0x120
-#define PMU_STATUS0             0x230
+/* ---- UMS9230 (QogirL6) GPU power & clock registers (from live X6525 DTB) ---- */
+#define UMS9230_PMU_APB_PA         0x64020000ULL
+#define UMS9230_PMU_GPU_TOP_CFG    0x02C4U
+#define UMS9230_PMU_GPU_FORCE_SHDN 0x02000000U
+#define UMS9230_PMU_PWR_STATUS     0x0500U
+#define UMS9230_PMU_GPU_TOP_MASK   0x001F0000U
+
+#define UMS9230_AON_APB_PA         0x64000000ULL
+#define UMS9230_AON_APB_EB0        0x0000U
+#define UMS9230_AON_APB_EB0_SET    0x1000U
+#define UMS9230_AON_APB_GPU_EB     0x00000800U
+
+#define UMS9230_GPU_APB_PA         0x23000000ULL
+#define UMS9230_GPU_CORE_CLK_REG   0x0004U
+#define UMS9230_GPU_MEM_CLK_REG    0x0008U
+#define UMS9230_GPU_SYS_CLK_REG    0x000CU
+#define UMS9230_GPU_CLK_GATE_EB    0x00000001U
 
 #define GPU_ID                  0x000
 #define GPU_L2_FEATURES         0x004
@@ -52,6 +65,7 @@
 #define SHADER_PWRON_LO         0x180
 #define TILER_PWRON_LO          0x190
 #define L2_PWRON_LO             0x1A0
+#define SHADER_PWRTRANS_LO      0x1C0
 #define GPU_COHERENCY_FEATURES  0x300
 #define GPU_THREAD_TLS_ALLOC    0x310
 #define GPU_STACK_PRESENT_LO    0xE00

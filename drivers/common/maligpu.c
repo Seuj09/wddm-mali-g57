@@ -20,22 +20,81 @@ static BOOLEAN Poll(MK_GPU *Gpu, ULONG Off, ULONG Mask, ULONG Want, ULONG Us)
 
 enum { STEP_PMU = 1, STEP_ID, STEP_RESET, STEP_POWER, STEP_MMU, STEP_READY };
 
-/* The firmware powers PD_GPU and sets its clock. A GPU access while the
- * domain is off or its bus is idle is an SError, so look before touching. */
+/* Unisoc UMS9230 (QogirL6): verify PD_GPU_TOP and GPU APB clock gates are
+ * active before touching Mali MMIO (attempting to power on if firmware left
+ * PD_GPU_TOP gated). Touching 0x23100000 while gated causes an SError. */
 static BOOLEAN PmuSaysGpuIsOn(void)
 {
     PHYSICAL_ADDRESS pa;
-    volatile ULONG *pmu;
-    ULONG status, ack;
+    volatile ULONG *pmu = NULL, *aon = NULL, *gapb = NULL;
+    ULONG topCfg, pwrSt, aonEb0, coreClk, memClk, sysClk;
+    BOOLEAN ok = FALSE;
 
-    pa.QuadPart = PMU_PA;
+    pa.QuadPart = UMS9230_PMU_APB_PA;
     pmu = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
-    if (pmu == NULL)
-        return FALSE;
-    status = READ_REGISTER_ULONG((PULONG)((PUCHAR)pmu + PMU_STATUS0));
-    ack = READ_REGISTER_ULONG((PULONG)((PUCHAR)pmu + PMU_ACK0));
-    MmUnmapIoSpace((PVOID)pmu, 0x1000);
-    return ((status >> 25) & 1) == 0 && (ack & 1) == 0;
+    pa.QuadPart = UMS9230_AON_APB_PA;
+    aon = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x2000, PAGE_READWRITE | PAGE_NOCACHE);
+    pa.QuadPart = UMS9230_GPU_APB_PA;
+    gapb = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (pmu == NULL || aon == NULL || gapb == NULL)
+        goto out;
+
+    topCfg = READ_REGISTER_ULONG((PULONG)((PUCHAR)pmu + UMS9230_PMU_GPU_TOP_CFG));
+    pwrSt  = READ_REGISTER_ULONG((PULONG)((PUCHAR)pmu + UMS9230_PMU_PWR_STATUS));
+    if ((topCfg & UMS9230_PMU_GPU_FORCE_SHDN) != 0 || (pwrSt & UMS9230_PMU_GPU_TOP_MASK) != 0) {
+        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)pmu + UMS9230_PMU_GPU_TOP_CFG),
+                             topCfg & ~UMS9230_PMU_GPU_FORCE_SHDN);
+        KeStallExecutionProcessor(100);
+        ULONG stable = 0;
+        for (ULONG i = 0; i < 400; i++) {
+            pwrSt = READ_REGISTER_ULONG((PULONG)((PUCHAR)pmu + UMS9230_PMU_PWR_STATUS));
+            if ((pwrSt & UMS9230_PMU_GPU_TOP_MASK) == 0) {
+                if (++stable >= 5)
+                    break;
+            } else {
+                stable = 0;
+                KeStallExecutionProcessor(50);
+            }
+        }
+        if (stable < 5)
+            goto out;
+    }
+
+    aonEb0 = READ_REGISTER_ULONG((PULONG)((PUCHAR)aon + UMS9230_AON_APB_EB0));
+    if ((aonEb0 & UMS9230_AON_APB_GPU_EB) == 0) {
+        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)aon + UMS9230_AON_APB_EB0_SET), UMS9230_AON_APB_GPU_EB);
+        KeStallExecutionProcessor(50);
+        aonEb0 = READ_REGISTER_ULONG((PULONG)((PUCHAR)aon + UMS9230_AON_APB_EB0));
+        if ((aonEb0 & UMS9230_AON_APB_GPU_EB) == 0)
+            goto out;
+    }
+
+    coreClk = READ_REGISTER_ULONG((PULONG)((PUCHAR)gapb + UMS9230_GPU_CORE_CLK_REG));
+    memClk  = READ_REGISTER_ULONG((PULONG)((PUCHAR)gapb + UMS9230_GPU_MEM_CLK_REG));
+    sysClk  = READ_REGISTER_ULONG((PULONG)((PUCHAR)gapb + UMS9230_GPU_SYS_CLK_REG));
+    if ((coreClk & UMS9230_GPU_CLK_GATE_EB) == 0)
+        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)gapb + UMS9230_GPU_CORE_CLK_REG), coreClk | UMS9230_GPU_CLK_GATE_EB);
+    if ((memClk & UMS9230_GPU_CLK_GATE_EB) == 0)
+        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)gapb + UMS9230_GPU_MEM_CLK_REG), memClk | UMS9230_GPU_CLK_GATE_EB);
+    if ((sysClk & UMS9230_GPU_CLK_GATE_EB) == 0)
+        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)gapb + UMS9230_GPU_SYS_CLK_REG), sysClk | UMS9230_GPU_CLK_GATE_EB);
+    KeStallExecutionProcessor(200);
+
+    coreClk = READ_REGISTER_ULONG((PULONG)((PUCHAR)gapb + UMS9230_GPU_CORE_CLK_REG));
+    memClk  = READ_REGISTER_ULONG((PULONG)((PUCHAR)gapb + UMS9230_GPU_MEM_CLK_REG));
+    sysClk  = READ_REGISTER_ULONG((PULONG)((PUCHAR)gapb + UMS9230_GPU_SYS_CLK_REG));
+    pwrSt   = READ_REGISTER_ULONG((PULONG)((PUCHAR)pmu  + UMS9230_PMU_PWR_STATUS));
+
+    ok = ((pwrSt & UMS9230_PMU_GPU_TOP_MASK) == 0) &&
+         ((coreClk & UMS9230_GPU_CLK_GATE_EB) != 0) &&
+         ((memClk  & UMS9230_GPU_CLK_GATE_EB) != 0) &&
+         ((sysClk  & UMS9230_GPU_CLK_GATE_EB) != 0);
+
+out:
+    if (gapb != NULL) MmUnmapIoSpace((PVOID)gapb, 0x1000);
+    if (aon  != NULL) MmUnmapIoSpace((PVOID)aon,  0x2000);
+    if (pmu  != NULL) MmUnmapIoSpace((PVOID)pmu,  0x1000);
+    return ok;
 }
 
 static void ReadFeatures(MK_GPU *Gpu)
@@ -103,6 +162,8 @@ static BOOLEAN GpuPowerOn(MK_GPU *Gpu)
     MK_WR(Gpu, SHADER_PWRON_LO, (ULONG)f->ShaderPresent);
     if (!Poll(Gpu, SHADER_READY_LO, 0xffffffff, (ULONG)f->ShaderPresent, 20000))
         return FALSE;
+    if (!Poll(Gpu, SHADER_PWRTRANS_LO, (ULONG)f->ShaderPresent, 0, 20000))
+        return FALSE;
     MK_WR(Gpu, TILER_PWRON_LO, (ULONG)f->TilerPresent);
     return Poll(Gpu, TILER_READY_LO, 0xffffffff, (ULONG)f->TilerPresent, 1000);
 }
@@ -148,8 +209,10 @@ NTSTATUS MkGpuInit(MK_GPU *Gpu)
         return STATUS_DEVICE_NOT_READY;
 
     MK_LOG(Gpu, L"Step", STEP_ID);
-    MK_LOG(Gpu, L"GpuId", MK_RD(Gpu, GPU_ID));
-    if ((MK_RD(Gpu, GPU_ID) >> 16) != 0x7402)
+    ULONG gpuId = MK_RD(Gpu, GPU_ID);
+    MK_LOG(Gpu, L"GpuId", gpuId);
+    ULONG prod = gpuId >> 16;
+    if (prod != 0x9091 && prod != 0x7402)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     MK_LOG(Gpu, L"Step", STEP_RESET);

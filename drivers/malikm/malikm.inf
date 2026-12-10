@@ -29,7 +29,7 @@ malikm.sys = 1
 %ProviderName% = Standard,NTARM64.10.0...16299
 
 [Standard.NTARM64.10.0...16299]
-%MK.DeviceDesc% = MK_Inst,ACPI\RKCP7402
+%MK.DeviceDesc% = MK_Inst,ACPI\SPRD9091
 
 [MK_Inst.NT]
 CopyFiles = MK_CopyFiles
@@ -54,7 +54,7 @@ KmdfService = malikm, MK_wdfsect
 KmdfLibraryVersion = 1.33
 
 [Strings]
-ProviderName  = "wddm-mali-g52"
-DiskName      = "Mali-G52 kernel driver"
-MK.DeviceDesc = "Arm Mali-G52 (Panfrost uAPI)"
-MK.SvcDesc    = "Arm Mali-G52 kernel driver"
+ProviderName  = "wddm-mali-g57 (forked from wddm-mali-g52)"
+DiskName      = "Mali-G57 kernel driver (UMS9230)"
+MK.DeviceDesc = "Arm Mali-G57 (Panfrost uAPI, UMS9230)"
+MK.SvcDesc    = "Arm Mali-G57 kernel driver"
