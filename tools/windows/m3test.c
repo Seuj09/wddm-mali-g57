@@ -64,11 +64,13 @@ static double now_ms(void)
     return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
 }
 
+static int g_valhall = 0;
+
 /* M1's job: a WRITE_VALUE header at +0, its payload at +32. */
 static void write_job(volatile uint32_t *job, mk_u64 target, uint32_t value)
 {
     memset((void *)job, 0, 64);
-    job[4] = 1u | (2u << 1) | (1u << 16);   /* is_64b, WRITE_VALUE, index 1 */
+    job[4] = (g_valhall ? 0u : 1u) | (2u << 1) | (1u << 16);   /* WRITE_VALUE, index 1 */
     job[8] = (uint32_t)target;
     job[9] = (uint32_t)(target >> 32);
     job[10] = 6;                             /* immediate 32 */
@@ -125,10 +127,12 @@ int main(void)
            param(0), param(1), param(2), param(4));
     printf("MMU_FEATURES 0x%llx  THREAD_FEATURES 0x%llx  MAX_THREADS %llu  JS_PRESENT 0x%llx\n",
            param(12), param(13), param(14), param(7));
-    if (param(0) != 0x7402) {
-        printf("FAIL: not a Mali-G52\n");
+    mk_u64 prod = param(0);
+    if (prod != 0x9091 && prod != 0x7402) {
+        printf("FAIL: unexpected GPU_PROD_ID 0x%llx\n", prod);
         return 1;
     }
+    g_valhall = ((prod >> 12) >= 9);
 
     CREATE_BO c = {4096, 0};
     if (drm(MALIKM_NR_PANFROST_CREATE_BO, &c, sizeof(c), NULL, 0)) {
