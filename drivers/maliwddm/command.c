@@ -1062,8 +1062,12 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
     w = min(P->Width ? P->Width : sw, sw);
     h = min(P->Height ? P->Height : sh, sh);
     pitch = P->Pitch ? P->Pitch : w * 4;
-    for (ULONG y = 0; y < h; y++)
-        RtlCopyMemory(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
+    if (pitch == A->Fb.Pitch && w * 4 == A->Fb.Pitch) {
+        RtlCopyMemory(A->FbVa, src, (SIZE_T)h * pitch);
+    } else {
+        for (ULONG y = 0; y < h; y++)
+            RtlCopyMemory(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
+    }
     A->FlipCopies++;
     A->LastPath = 2;
     MwTickAdd(&A->FlipCopyTicks, &A->FlipCopyMaxTicks, t0);

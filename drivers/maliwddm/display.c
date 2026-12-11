@@ -307,6 +307,82 @@ static NTSTATUS EvalEdid(MW_ADAPTER *A, ULONG Signature, PACPI_EVAL_OUTPUT_BUFFE
                                         sizeof(in), Out, OutSize);
 }
 
+/* Synthesize a valid 128-byte EDID 1.3 block for the internal MIPI DSI panel
+ * when the ACPI DSDT provides no EDID method. Without an EDID Windows binds
+ * Generic Non-PnP Monitor (MONITOR\Default_Monitor), which can prevent the
+ * Windows 11 Quick Settings brightness slider from enabling. */
+static void SynthesizePanelEdid(MW_ADAPTER *A)
+{
+    static const UCHAR hdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+    static const UCHAR chrom[10] = { 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54 };
+    static const UCHAR range[18] = {
+        0x00, 0x00, 0x00, 0xFD, 0x00, 60, 120, 30, 200, 20, 0x00, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20
+    };
+    static const UCHAR name[18] = {
+        0x00, 0x00, 0x00, 0xFC, 0x00, 'X', '6', '5', '2', '5', ' ', 'D', 'S', 'I', 0x0A, 0x20, 0x20, 0x20
+    };
+    UCHAR *e = A->Edid;
+    ULONG hz = MwSetting(A, L"RefreshHz", 90);
+    UINT ha = A->Fb.Width, hb = 280;
+    UINT va = A->Fb.Height, vb = 45;
+    ULONG clk10k;
+    UCHAR sum = 0;
+
+    if (ha == 0 || va == 0 || ha > 4095 || va > 4095)
+        return;
+    if (hz < 30 || hz > 120)
+        hz = 90;
+    clk10k = (ULONG)(((ULONG64)(ha + hb) * (va + vb) * hz + 5000ULL) / 10000ULL);
+    if (clk10k == 0 || clk10k > 0xFFFFu)
+        return;
+
+    RtlZeroMemory(e, 128);
+    RtlCopyMemory(e, hdr, sizeof(hdr));
+    e[8] = 0x4E; e[9] = 0x12;       /* Manufacturer "SPR" */
+    e[10] = 0x25; e[11] = 0x65;     /* Product 0x6525 (X6525) */
+    e[12] = 0x01;                   /* Serial 1 */
+    e[16] = 1; e[17] = 36;          /* Week 1, 2026 */
+    e[18] = 1; e[19] = 3;           /* EDID 1.3 */
+    e[20] = 0x80;                   /* Digital input */
+    e[21] = 7; e[22] = 15;          /* 68x152 mm (~6.6" 20:9 panel) */
+    e[23] = 120;                    /* Gamma 2.2 */
+    e[24] = 0x0A;                   /* RGB color, preferred timing in DTD 0 */
+    RtlCopyMemory(e + 25, chrom, sizeof(chrom));
+    for (ULONG i = 38; i < 54; i++)
+        e[i] = 0x01;                /* Unused standard timings */
+
+    /* DTD 0: exact active + blanking at RefreshHz */
+    e[54] = (UCHAR)(clk10k & 0xFFu);
+    e[55] = (UCHAR)((clk10k >> 8) & 0xFFu);
+    e[56] = (UCHAR)(ha & 0xFFu);
+    e[57] = (UCHAR)(hb & 0xFFu);
+    e[58] = (UCHAR)(((ha >> 4) & 0xF0u) | ((hb >> 8) & 0x0Fu));
+    e[59] = (UCHAR)(va & 0xFFu);
+    e[60] = (UCHAR)(vb & 0xFFu);
+    e[61] = (UCHAR)(((va >> 4) & 0xF0u) | ((vb >> 8) & 0x0Fu));
+    e[62] = 40;                     /* HFP */
+    e[63] = 40;                     /* HSync */
+    e[64] = (10u << 4) | 5u;        /* VFP=10, VSync=5 */
+    e[65] = 0;
+    e[66] = 68;                     /* 68 mm width */
+    e[67] = 152;                    /* 152 mm height */
+    e[68] = 0;
+    e[69] = 0;
+    e[70] = 0;
+    e[71] = 0x1E;                   /* Progressive, digital separate sync */
+
+    RtlCopyMemory(e + 72, range, sizeof(range));
+    RtlCopyMemory(e + 90, name, sizeof(name));
+    e[108 + 3] = 0x10;              /* Dummy descriptor */
+    e[126] = 0;                     /* 0 extension blocks */
+    for (ULONG i = 0; i < 127; i++)
+        sum = (UCHAR)(sum + e[i]);
+    e[127] = (UCHAR)(0u - sum);
+    A->EdidSize = 128;
+    MwLog(A, L"TimingRefreshHz", hz);
+    MwLog(A, L"EdidSynthetic", 1);
+}
+
 /* PASSIVE_LEVEL, from StartDevice. Registry trace: EdidEval (the status of
  * the evaluation), EdidBytes, EdidTiming (1: the target mode is the EDID's
  * detailed timing, 0: made up). */
@@ -341,6 +417,8 @@ static void ReadEdid(MW_ADAPTER *A)
         }
     }
     ExFreePoolWithTag(out, MW_TAG);
+    if (A->EdidSize == 0)
+        SynthesizePanelEdid(A);
     MwLog(A, L"EdidBytes", A->EdidSize);
 }
 
