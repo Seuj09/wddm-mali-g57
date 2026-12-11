@@ -76,6 +76,12 @@ void MwHpdSettings(MW_ADAPTER *A)
 {
     MW_HDMI *H = &A->Hdmi;
 
+    /* UMS9230 internal MIPI DSI panel only; disable RK3576 HDMI/DP HPD
+     * so none of the RK3576 HDMI/GRF/VOP/DP MMIO blocks are ever mapped. */
+    H->Level = 0;
+    MwLog(A, L"Hpd_LevelFrom", 2u);
+    return;
+#if 0
     /* An explicit HdmiHpd wins (0 or 1 to go back); without one, 3 on an
      * HDMI boot and 0 when the firmware handed over a DSI panel (hdmi_calc.h
      * MwHpdLevelFor). The panel is known by GPU0's second memory resource,
@@ -144,6 +150,7 @@ void MwHpdSettings(MW_ADAPTER *A)
     MwLog(A, L"Hpd_Exclusive", H->Exclusive);
     MwLog(A, L"Hpd_Default60", H->Default60);
     MwLog(A, L"Hpd_ExtendSetting", H->ExtendSetting);
+#endif
 }
 
 /* Level 3: the framebuffer of the driver's own mode sets, allocated now,

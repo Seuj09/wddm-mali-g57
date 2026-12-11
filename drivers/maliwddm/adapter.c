@@ -183,91 +183,13 @@ static NTSTATUS APIENTRY MwAddDevice(IN_CONST_PDEVICE_OBJECT Pdo, OUT_PPVOID Con
  *
  * Above 600 MHz, a job that faults or times out puts the clock back to
  * GPLL / 2 = 594 MHz at once (GpuClkFallbacks counts it). */
-#define MW_CRU_CLKSEL165   0x27200594u
-#define MW_GPU_MAX_HZ      600000000u
-#define MW_GPU_CEIL_HZ     950000000u   /* mainline's highest operating point */
-#define MW_RAIL_UV_MIN     550000u      /* vdd_gpu_s0 regulator-min/max-microvolt */
-#define MW_RAIL_UV_MAX     900000u
+/* UMS9230 GPU clock / thermal stubs: RK3576 CRU (0x27200000) and TSADC
+ * (0x2AE70000) do not exist on UMS9230 and touching them causes an ARM64
+ * SError. Keep TDR log work-item init and safe 384 MHz / 614.4 MHz reporting. */
+#define MW_UMS9230_GPU_HZ       384000000u
+#define MW_UMS9230_GPU_MAX_HZ   614400000u
 
-static const ULONG MwGpuPll[8] = { 1188000000u, 1000000000u, 0, 702000000u, 0, 0, 0, 0 };
-
-/* MHz, mainline opp-microvolt, vendor plain-RK3576 slowest level (0: none). */
-static const struct { ULONG Mhz, Mainline, Vendor; } MwGpuOpp[] = {
-    { 300, 700000, 712500 }, { 400, 700000, 712500 }, { 500, 700000, 712500 },
-    { 600, 700000, 712500 }, { 700, 725000, 750000 }, { 800, 775000, 812500 },
-    { 900, 825000, 875000 }, { 950, 850000, 0 },
-};
-
-/* The firmware's report (edk2-rk3576 GpuRail.h, GPU_RAIL_REPORT). */
-#pragma pack(push, 1)
-typedef struct {
-    ULONG Signature;
-    USHORT Version, Size;
-    ULONG RailUv;
-    UCHAR OnVsel, SlpVsel, PowerEn1, Buck5Config;
-    UCHAR Specification, GpuLeakage, Flags, Reserved0;
-    USHORT OppInfoMinMhz, OppInfoMaxMhz;
-    UCHAR OppInfoVoltMv, OppInfoLength;
-    USHORT Reserved1;
-    ULONG ClkSel165;
-} MW_GPU_RAIL_REPORT;
-#pragma pack(pop)
-C_ASSERT(sizeof(MW_GPU_RAIL_REPORT) == 32);
-#define MW_GPU_RAIL_SIGNATURE   0x52555047u   /* 'G' 'P' 'U' 'R' */
-#define MW_GPU_RAIL_VALID       0x01u
-#define MW_GPU_RAIL_OTP_VALID   0x04u
-#define MW_GPU_RAIL_PLAIN       0x08u
-
-/* 7701c75f-f454-4aab-9445-117f09fb87cf, edk2-rk3576 GpuRail.c */
-static GUID MwGpuRailGuid = { 0x7701c75f, 0xf454, 0x4aab, { 0x94, 0x45, 0x11, 0x7f, 0x09, 0xfb, 0x87, 0xcf } };
-
-/* The TSADC (TRM chapter 19): its CRU gates are CLKGATE_CON(13) bits 8
- * (pclk) and 9 (clk), its resets SOFTRST_CON(13) bits 8 and 9, all in the
- * CRU page this driver already maps for CLKSEL_CON165; sampling runs when
- * TSADC_AUTO_CON bit 0 is set (edk2-rk3576 Rk3576TsadcLib.c, which starts
- * it and arms TSHUT). A read of the TSADC while it is gated or in reset can
- * be an SError on this SoC, so the TSADC is read only after the CRU says it
- * runs (TsadcMapIfRunning) or with the setting PerfTemp 1. */
-#define MW_TSADC_PA          0x2AE70000u
-#define MW_TSADC_AUTO_CON    0x004u
-#define MW_TSADC_DATA(n)     (0x02Cu + (n) * 4u)
-#define MW_CRU_PA            0x27200000u
-#define MW_CRU_GATE13        0x834u
-#define MW_CRU_SOFTRST13     0xA34u
-#define MW_TSADC_CRU_BITS    0x300u
-
-static PUCHAR TsadcMapIfRunning(MW_ADAPTER *A)
-{
-    PHYSICAL_ADDRESS pa;
-    PUCHAR cru, ts;
-    ULONG gate, rst, autocon;
-
-    pa.QuadPart = MW_CRU_PA;
-    cru = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-    if (cru == NULL)
-        return NULL;
-    gate = READ_REGISTER_ULONG((PULONG)(cru + MW_CRU_GATE13));
-    rst = READ_REGISTER_ULONG((PULONG)(cru + MW_CRU_SOFTRST13));
-    MmUnmapIoSpace(cru, PAGE_SIZE);
-    if ((gate & MW_TSADC_CRU_BITS) != 0 || (rst & MW_TSADC_CRU_BITS) != 0) {
-        MwLog(A, L"TsadcNotRunningGate", gate);
-        return NULL;
-    }
-    pa.QuadPart = MW_TSADC_PA;
-    ts = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-    if (ts == NULL)
-        return NULL;
-    autocon = READ_REGISTER_ULONG((PULONG)(ts + MW_TSADC_AUTO_CON));
-    if ((autocon & 1u) == 0) {
-        MmUnmapIoSpace(ts, PAGE_SIZE);
-        MwLog(A, L"TsadcNotRunningAuto", autocon);
-        return NULL;
-    }
-    return ts;
-}
-
-static BOOLEAN SyncThermDrop(PVOID Context);
-static BOOLEAN SyncThermRestore(PVOID Context);
+PDRIVER_OBJECT MwDriverObject;
 
 /* The TDR snapshots not written yet (command.c, TdrSnap), as
  * Tdr<n>_<field>, n = the snapshot's number mod MW_TDR_SNAPS. */
@@ -342,118 +264,21 @@ void MwTdrLogQueue(MW_ADAPTER *A)
     ClkLogQueue(A);
 }
 
-/* Once a second while GpuClkHigh is on (thermal_calc.h): faults above
- * 600 MHz since the last reading first, then the temperature. */
-static VOID ThermDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
-{
-    MW_ADAPTER *a = (MW_ADAPTER *)Context;
-    KIRQL old;
-    long mc = 0;
-    int valid, act;
-    BOOLEAN ret = FALSE, changed = FALSE;
-    ULONG64 now = KeQueryInterruptTime() / 10000;
-    LONG faults;
-    UNREFERENCED_PARAMETER(Dpc);
-    UNREFERENCED_PARAMETER(Arg1);
-    UNREFERENCED_PARAMETER(Arg2);
-
-    if (!a->ThermOn || a->TsadcVa == NULL)
-        return;
-    valid = MwThermalHotter(READ_REGISTER_ULONG((PULONG)(a->TsadcVa + MW_TSADC_DATA(MW_THERMAL_CH_A))),
-                            READ_REGISTER_ULONG((PULONG)(a->TsadcVa + MW_TSADC_DATA(MW_THERMAL_CH_B))), &mc);
-    KeAcquireSpinLock(&a->ClkLock, &old);
-    faults = a->HighFaultEvents;
-    while (a->HighFaultsSeen != faults) {
-        a->HighFaultsSeen++;
-        (void)MwThermalFault(&a->Therm, now, 1);
-        changed = TRUE;
-    }
-    act = MwThermalStep(&a->Therm, valid, mc, now, a->RestoreHoldMs);
-    if (act == MW_THERMAL_DROP) {
-        InterlockedIncrement((volatile LONG *)&a->GpuClkThermalDrops);
-        (void)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SyncThermDrop, a, 0, &ret);
-        changed = TRUE;
-    } else if (act == MW_THERMAL_RESTORE) {
-        if (NT_SUCCESS(a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SyncThermRestore, a, 0, &ret)) && ret)
-            InterlockedIncrement((volatile LONG *)&a->GpuClkThermalRestores);
-        changed = TRUE;
-    }
-    KeReleaseSpinLock(&a->ClkLock, old);
-    if (changed)
-        ClkLogQueue(a);
-}
-
-/* Once per start, at passive level, before any stored clock is applied. */
+/* Once per start, at passive level: initialize TDR log work item and
+ * zero RK3576 CRU/TSADC fields without mapping any RK3576 MMIO. */
 static void GpuRailInit(MW_ADAPTER *A)
 {
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"GpuRail");
-    MW_GPU_RAIL_REPORT r;
-    ULONG len = sizeof(r), attr = 0, fw = 0, reg, high;
-    int fromDefault = 0;
-
     A->RailUv = 0;
     A->RailSource = 0;
     A->RailOtpMv = 0;
     A->RailOtpMinMhz = A->RailOtpMaxMhz = 0;
     A->RailNotPlain = FALSE;
+    A->GpuClkHigh = 0;
     A->GpuClkHighDefault = FALSE;
-    /* Absent or not: decided once the firmware's report is read (below). */
-    high = MwSetting(A, L"GpuClkHigh", MW_CK_SETTING_ABSENT);
-    /* Temperature and clock for Task Manager (QAI 24 to 27, 2.x only). */
     A->PerfData = MwSetting(A, L"PerfData", 1);
     A->PerfSeen = 0;
-
-    RtlZeroMemory(&r, sizeof(r));
-    if (NT_SUCCESS(ExGetFirmwareEnvironmentVariable(&name, &MwGpuRailGuid, &r, &len, &attr)) &&
-        len == sizeof(r) && r.Signature == MW_GPU_RAIL_SIGNATURE && r.Version == 1 &&
-        r.Size == sizeof(r)) {
-        MwLog(A, L"GpuRailFwFlags", r.Flags);
-        if ((r.Flags & MW_GPU_RAIL_OTP_VALID) && !(r.Flags & MW_GPU_RAIL_PLAIN))
-            A->RailNotPlain = TRUE;
-        if ((r.Flags & MW_GPU_RAIL_OTP_VALID) && r.OppInfoVoltMv != 0) {
-            A->RailOtpMv = r.OppInfoVoltMv;
-            A->RailOtpMinMhz = r.OppInfoMinMhz;
-            A->RailOtpMaxMhz = r.OppInfoMaxMhz;
-        }
-        if ((r.Flags & MW_GPU_RAIL_VALID) && r.RailUv >= MW_RAIL_UV_MIN && r.RailUv <= MW_RAIL_UV_MAX)
-            fw = r.RailUv;
-        MwLog(A, L"GpuRailFwUv", fw);
-    } else {
-        MwLog(A, L"GpuRailFwUv", 0);
-    }
-    reg = MwSetting(A, L"GpuRailUv", 0);
-    if (reg < MW_RAIL_UV_MIN || reg > MW_RAIL_UV_MAX)
-        reg = 0;
-    if (fw != 0 && reg != 0) {
-        A->RailUv = fw < reg ? fw : reg;
-        A->RailSource = 3;
-    } else if (fw != 0) {
-        A->RailUv = fw;
-        A->RailSource = 1;
-    } else if (reg != 0) {
-        A->RailUv = reg;
-        A->RailSource = 2;
-    }
-    /* On by default only on the firmware's own reading of 775 mV or more
-     * (gpuclk_calc.h, MwClkHighDefault); GpuClkHigh 0 still turns it off. */
-    A->GpuClkHigh = MwClkHighDefault(high, fw, A->RailNotPlain, &fromDefault);
-    A->GpuClkHighDefault = fromDefault != 0;
-    MwLog(A, L"GpuRailUv", A->RailUv);
-    MwLog(A, L"GpuClkHighSetting", A->GpuClkHigh);
-    MwLog(A, L"GpuClkHighDefault", fromDefault ? 1 : 0);
-
-    /* Mapped for the whole start: every clock change is written from the
-     * interrupt's level, between two job chains (gpuclk_calc.h). */
-    if (A->CruClkVa == NULL) {
-        PHYSICAL_ADDRESS pa;
-        pa.QuadPart = MW_CRU_CLKSEL165 & ~0xFFFu;
-        A->CruClkVa = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-    }
-
-    /* The temperature guard: without a TSADC that runs, no clock above
-     * 600 MHz (GpuClkWrite checks ThermOn). The TSADC stays mapped for the
-     * start either way once it runs, which also lets the perf escape show
-     * temperatures without PerfTemp. */
+    A->CruClkVa = NULL;
+    A->TsadcVa = NULL;
     KeInitializeSpinLock(&A->ClkLock);
     RtlZeroMemory(&A->Therm, sizeof(A->Therm));
     A->GpuClkWanted = 0;
@@ -461,286 +286,60 @@ static void GpuRailInit(MW_ADAPTER *A)
     A->ClkPending = 0;
     A->HighFaultEvents = 0;
     A->HighFaultsSeen = 0;
-    A->RestoreHoldMs = MwThermalHoldMs(MwSetting(A, L"GpuClkRestoreHoldSec", 0));
-    MwLog(A, L"GpuClkRestoreHoldMs", (ULONG)A->RestoreHoldMs);
+    A->RestoreHoldMs = 0;
     if (A->ClkLogItem == NULL && MwDriverObject != NULL) {
         A->ClkLogItem = (PIO_WORKITEM)ExAllocatePool2(POOL_FLAG_NON_PAGED, IoSizeofWorkItem(), MW_TAG);
         if (A->ClkLogItem != NULL)
             IoInitializeWorkItem(MwDriverObject, A->ClkLogItem);
     }
-    if (A->TsadcVa == NULL)
-        A->TsadcVa = TsadcMapIfRunning(A);
-    if (A->GpuClkHigh != 0 && A->TsadcVa != NULL) {
-        LARGE_INTEGER due;
-        KeInitializeTimer(&A->ThermTimer);
-        KeInitializeDpc(&A->ThermDpc, ThermDpc, A);
-        due.QuadPart = -10000LL * MW_THERMAL_PERIOD_MS;
-        KeSetTimerEx(&A->ThermTimer, due, MW_THERMAL_PERIOD_MS, &A->ThermDpc);
-        A->ThermOn = TRUE;
-    }
-    MwLog(A, L"GpuClkThermalGuard", A->ThermOn ? 1 : 0);
+    MwLog(A, L"GpuClkThermalGuard", 0);
 }
 
-/* The supply the rate needs, by the table GpuClkHigh picks; 0 when no
- * operating point covers it. */
-static ULONG GpuRequiredUv(MW_ADAPTER *A, ULONG Hz)
-{
-    ULONG mhz = (Hz + 999999u) / 1000000u;
-
-    for (ULONG i = 0; i < ARRAYSIZE(MwGpuOpp); i++) {
-        ULONG uv;
-        if (MwGpuOpp[i].Mhz < mhz)
-            continue;
-        uv = A->GpuClkHigh == 2 ? MwGpuOpp[i].Vendor : MwGpuOpp[i].Mainline;
-        if (uv != 0 && A->RailOtpMv != 0 &&
-            MwGpuOpp[i].Mhz >= A->RailOtpMinMhz && MwGpuOpp[i].Mhz <= A->RailOtpMaxMhz)
-            uv += A->RailOtpMv * 1000u;
-        return uv;
-    }
-    return 0;
-}
-
-/* The highest rate GpuClkWrite would accept now, in Hz. */
-static ULONG GpuAllowedHz(MW_ADAPTER *A)
-{
-    ULONG best = MW_GPU_MAX_HZ;
-
-    if (A->GpuClkHigh == 0 || A->RailUv == 0 || A->RailNotPlain)
-        return best;
-    for (ULONG i = 0; i < ARRAYSIZE(MwGpuOpp); i++) {
-        ULONG need = GpuRequiredUv(A, MwGpuOpp[i].Mhz * 1000000u);
-        if (need != 0 && need <= A->RailUv && MwGpuOpp[i].Mhz * 1000000u > best)
-            best = MwGpuOpp[i].Mhz * 1000000u;
-    }
-    return best;
-}
-
-/* ---- the clock switch (gpuclk_calc.h) ----
- * Every change goes through ClkRequest at the interrupt's level: it is
- * written at once when no job chain runs, else by Kick between the
- * running chain and the next (MwGpuClkBetweenChains). The writes are
- * mainline's order, one field at a time (MwClkSteps). */
-
-typedef struct {
-    MW_ADAPTER *A;
-    ULONG Val;
-} MW_CLK_REQ;
-
-PDRIVER_OBJECT MwDriverObject;
-
-static void ClkApply(MW_ADAPTER *A)
-{
-    ULONG want = A->ClkPending, cur, w[2], n;
-    PUCHAR reg = A->CruClkVa;
-    unsigned long hz;
-
-    if (want == 0)
-        return;
-    A->ClkPending = 0;
-    if (reg == NULL)
-        return;
-    want &= 0xFFu;
-    cur = READ_REGISTER_ULONG((PULONG)(reg + (MW_CRU_CLKSEL165 & 0xFFFu))) & 0xFFu;
-    n = MwClkSteps(cur, want, MwGpuPll, w);
-    for (ULONG i = 0; i < n; i++)
-        WRITE_REGISTER_ULONG((PULONG)(reg + (MW_CRU_CLKSEL165 & 0xFFFu)), w[i]);
-    hz = MwClkRate(want, MwGpuPll);
-    A->GpuClk = (((want >> MW_CK_MUX_SHIFT) & 7u) << 8) | ((want & MW_CK_DIV_MASK) + 1u);
-    A->GpuClkIsHigh = hz > MW_GPU_MAX_HZ;
-    A->ClkSwitches++;
-}
-
-/* Interrupt level, synchronised: ask for Val (MwClkVal). */
-static BOOLEAN ClkRequest(MW_ADAPTER *A, ULONG Val)
-{
-    A->ClkPending = MW_CLK_PENDING | (Val & 0xFFu);
-    if (A->Running) {
-        A->ClkDeferred++;
-        return FALSE;
-    }
-    ClkApply(A);
-    return TRUE;
-}
-
-static BOOLEAN SyncClkRequest(PVOID Context)
-{
-    MW_CLK_REQ *r = (MW_CLK_REQ *)Context;
-    return ClkRequest(r->A, r->Val);
-}
-
-/* From Kick (command.c), with no chain running, before the next starts. */
 void MwGpuClkBetweenChains(MW_ADAPTER *A)
 {
-    if (A->ClkPending != 0)
-        ClkApply(A);
+    UNREFERENCED_PARAMETER(A);
 }
 
-/* The 594 MHz after a fault is above 600 only if pending says so. */
-static BOOLEAN ClkHighNowOrSoon(MW_ADAPTER *A)
-{
-    ULONG p = A->ClkPending;
-    if (p != 0)
-        return MwClkRate(p & 0xFFu, MwGpuPll) > MW_GPU_MAX_HZ;
-    return A->GpuClkIsHigh;
-}
-
-static NTSTATUS GpuClkWrite(MW_ADAPTER *A, ULONG Parent, ULONG Div)
-{
-    PUCHAR reg;
-    ULONG hz, cur;
-    BOOLEAN high;
-
-    if (Parent > 7 || MwGpuPll[Parent] == 0 || Div < 1 || Div > 32)
-        return STATUS_INVALID_PARAMETER;
-    hz = MwGpuPll[Parent] / Div;
-    high = hz > MW_GPU_MAX_HZ;
-    if (high) {
-        /* Every condition, each logged when it is the one that refuses. */
-        if (A->GpuClkHigh == 0)
-            return STATUS_INVALID_PARAMETER;
-        if (hz > MW_GPU_CEIL_HZ || A->RailUv == 0 || A->RailNotPlain || A->CruClkVa == NULL) {
-            MwLog(A, L"GpuClkRefusedHz", hz);
-            return STATUS_INVALID_PARAMETER;
-        }
-        if (!A->ThermOn) {
-            MwLog(A, L"GpuClkRefusedNoTemp", hz);
-            return STATUS_INVALID_DEVICE_STATE;
-        }
-        if (GpuRequiredUv(A, hz) == 0 || GpuRequiredUv(A, hz) > A->RailUv) {
-            MwLog(A, L"GpuClkRefusedHz", hz);
-            MwLog(A, L"GpuClkNeedsUv", GpuRequiredUv(A, hz));
-            return STATUS_INVALID_PARAMETER;
-        }
-    }
-    reg = A->CruClkVa;
-    if (reg == NULL)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    cur = READ_REGISTER_ULONG((PULONG)(reg + (MW_CRU_CLKSEL165 & 0xFFFu)));
-    if (high && (cur & 0x100u) != 0) {
-        /* On the PVTPLL path the mux written here is not the GPU's clock,
-         * and what the GPU runs at is not known. */
-        MwLog(A, L"GpuClkRefusedPvtpll", cur);
-        return STATUS_INVALID_DEVICE_STATE;
-    }
-    {
-        KIRQL old;
-        BOOLEAN held, ret = FALSE;
-        MW_CLK_REQ req;
-
-        KeAcquireSpinLock(&A->ClkLock, &old);
-        /* Hot, or locked after faults: the clock asked for is kept, and
-         * comes back when the guard allows (thermal_calc.h). */
-        held = high && MwThrottleReason(&A->Therm) != MW_THROTTLE_NONE;
-        A->GpuClkWanted = high ? ((Parent << 8) | Div) : 0;
-        if (!held) {
-            req.A = A;
-            req.Val = MwClkVal(Parent, Div);
-            if (!NT_SUCCESS(A->Dxgk.DxgkCbSynchronizeExecution(A->Dxgk.DeviceHandle, SyncClkRequest, &req, 0, &ret)) &&
-                !A->Running) {
-                /* No interrupt to synchronise with yet (StartDevice
-                 * applying the stored GpuClk): nothing runs either. */
-                A->ClkPending = MW_CLK_PENDING | req.Val;
-                ClkApply(A);
-            }
-        }
-        KeReleaseSpinLock(&A->ClkLock, old);
-        if (held) {
-            MwLog(A, L"GpuClkHeld", hz);
-            MwLog(A, L"GpuClkThrottleReason", MwThrottleReason(&A->Therm));
-            return STATUS_SUCCESS;
-        }
-    }
-    MwLog(A, L"GpuClkHz", hz);
-    return STATUS_SUCCESS;
-}
-
-/* At the interrupt's level: 594 MHz (GPLL / 2), between chains. TRUE when
- * the clock was or was going to be above 600 MHz. */
-static BOOLEAN GpuClkSafe(MW_ADAPTER *A)
-{
-    if (!ClkHighNowOrSoon(A) || A->CruClkVa == NULL)
-        return FALSE;
-    (void)ClkRequest(A, MwClkVal(0, 2));
-    return TRUE;
-}
-
-/* From Reap, at the interrupt: a job faulted or timed out, and the chain is
- * no longer running, so the drop is written at once. Above 600 MHz it
- * counts for the fault policy (ThermDpc folds it in); the clock asked for
- * is kept. Nothing logged here (MwLog needs passive level). */
 void MwGpuClkFallback(MW_ADAPTER *A)
 {
-    if (GpuClkSafe(A)) {
-        A->GpuClkFallbacks++;
-        InterlockedIncrement(&A->HighFaultEvents);
-    }
+    UNREFERENCED_PARAMETER(A);
 }
 
-/* From SyncReset (a TDR), the same. */
 void MwGpuClkResetFault(MW_ADAPTER *A)
 {
-    MwGpuClkFallback(A);
-}
-
-/* At the interrupt's level (DxgkCbSynchronizeExecution), from ThermDpc. */
-static BOOLEAN SyncThermDrop(PVOID Context)
-{
-    return GpuClkSafe((MW_ADAPTER *)Context);
-}
-
-static BOOLEAN SyncThermRestore(PVOID Context)
-{
-    MW_ADAPTER *a = (MW_ADAPTER *)Context;
-    ULONG w = a->GpuClkWanted;
-
-    /* Only the clock that was asked for, and only over a clock at or
-     * below 600 MHz (594 from a drop). */
-    if (w == 0 || ClkHighNowOrSoon(a) || a->CruClkVa == NULL)
-        return FALSE;
-    (void)ClkRequest(a, MwClkVal(w >> 8, w & 0xFF));
-    return TRUE;
+    UNREFERENCED_PARAMETER(A);
 }
 
 static NTSTATUS GpuClk(MW_ADAPTER *A, MW_ESCAPE_GPUCLK_DATA *D, ULONG Size)
 {
-    NTSTATUS st = STATUS_SUCCESS;
-
-    if (D->Mode == 1 || D->Mode == 2) {
-        st = GpuClkWrite(A, D->Parent, D->Div);
-        if (NT_SUCCESS(st) && D->Mode == 2)
-            MwSetSetting(A, L"GpuClk", (D->Parent << 8) | D->Div);
-    } else if (D->Mode == 3) {
-        MwSetSetting(A, L"GpuClk", 0);
-    }
-    D->Applied = A->GpuClk;
-    D->Stored = MwSetting(A, L"GpuClk", 0);
+    UNREFERENCED_PARAMETER(A);
+    D->Applied = 0;
+    D->Stored = 0;
     if (Size >= MW_ESCAPE_GPUCLK_V2_SIZE) {
-        D->High = A->GpuClkHigh;
-        D->RailUv = A->RailUv;
-        D->RailSource = A->RailSource | (A->RailNotPlain ? 0x100u : 0) |
-                        (A->GpuClkHighDefault ? 0x200u : 0);
-        D->AllowedHz = GpuAllowedHz(A);
-        D->NeedUv702 = A->GpuClkHigh != 0 ? GpuRequiredUv(A, 702000000u) : 0;
-        D->Fallbacks = A->GpuClkFallbacks;
+        D->High = 0;
+        D->RailUv = 0;
+        D->RailSource = 0;
+        D->AllowedHz = MW_UMS9230_GPU_MAX_HZ;
+        D->NeedUv702 = 0;
+        D->Fallbacks = 0;
     }
     if (Size >= sizeof(MW_ESCAPE_GPUCLK_DATA)) {
-        D->ThermalGuard = A->ThermOn ? 1 : 0;
-        D->ThermalHeld = A->Therm.Held ? 1 : 0;
-        D->ThermalMilliC = (mw_s32)A->Therm.LastMilliC;
-        D->ThermalDrops = A->GpuClkThermalDrops;
-        D->ThermalRestores = A->GpuClkThermalRestores;
-        D->Wanted = A->GpuClkWanted;
+        D->ThermalGuard = 0;
+        D->ThermalHeld = 0;
+        D->ThermalMilliC = 0;
+        D->ThermalDrops = 0;
+        D->ThermalRestores = 0;
+        D->Wanted = 0;
     }
     if (Size >= MW_ESCAPE_GPUCLK_V3_SIZE) {
-        ULONG64 now = KeQueryInterruptTime() / 10000;
-        D->ThrottleReason = MwThrottleReason(&A->Therm);
-        D->HighFaults = A->Therm.HighFaults;
-        D->RestoreHoldSec = (mw_u32)(A->RestoreHoldMs / 1000);
-        D->CoolForSec = A->Therm.Held && A->Therm.CoolSinceMs != 0 ? (mw_u32)((now - A->Therm.CoolSinceMs) / 1000) : 0;
-        D->Switches = A->ClkSwitches;
-        D->Deferred = A->ClkDeferred;
+        D->ThrottleReason = MW_THROTTLE_NONE;
+        D->HighFaults = 0;
+        D->RestoreHoldSec = 0;
+        D->CoolForSec = 0;
+        D->Switches = 0;
+        D->Deferred = 0;
     }
-    return st;
+    return STATUS_SUCCESS;
 }
 
 /* What Settings, dxdiag and Win32_VideoController show for an adapter comes
@@ -749,11 +348,11 @@ static NTSTATUS GpuClk(MW_ADAPTER *A, MW_ESCAPE_GPUCLK_DATA *D, ULONG Size)
  * dedicated memory to report: every allocation is system memory. */
 static void PublishIdentity(MW_ADAPTER *A)
 {
-    static const WCHAR chip[] = L"Arm Mali-G52 (Bifrost)";
-    static const WCHAR name[] = L"Rockchip RK3576 Mali-G52";
-    static const WCHAR dac[] = L"Rockchip VOP2, HDMI";
-    static const WCHAR dsi[] = L"Rockchip VOP2, MIPI DSI";   /* an internal panel, backlight.c */
-    static const WCHAR bios[] = L"UEFI (edk2-rk3576)";
+    static const WCHAR chip[] = L"Arm Mali-G57 MC1 (Valhall)";
+    static const WCHAR name[] = L"Unisoc UMS9230 Mali-G57";
+    static const WCHAR dac[] = L"Unisoc DPU, MIPI DSI";
+    static const WCHAR dsi[] = L"Unisoc DPU, MIPI DSI";
+    static const WCHAR bios[] = L"UEFI (edk2-sprd)";
     static const struct { PCWSTR Name; const WCHAR *Text; ULONG Bytes; } v[] = {
         { L"HardwareInformation.ChipType", chip, sizeof(chip) },
         { L"HardwareInformation.AdapterString", name, sizeof(name) },
@@ -852,21 +451,6 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
 #endif
     PublishIdentity(a);
     GpuRailInit(a);
-    {
-        /* A stored GpuClk wins; with none and GpuClkHigh on (by default
-         * where the firmware set the rail to 775 mV), 702 MHz, under the
-         * temperature guard and the fault policy; otherwise 594 MHz, not
-         * the firmware's 198 (gpuclk_calc.h, MwClkStartWant). GpuClkWrite
-         * checks everything again. */
-        ULONG need = GpuRequiredUv(a, 702000000u);
-        BOOLEAN ok702 = a->ThermOn && need != 0 && a->RailUv != 0 && need <= a->RailUv && !a->RailNotPlain;
-        ULONG clk = MwClkStartWant(MwSetting(a, L"GpuClk", 0), a->GpuClkHigh, ok702);
-        if (a->GpuUp && clk != 0) {
-            if (MwSetting(a, L"GpuClk", 0) == 0)
-                MwLog(a, L"GpuClkStartDefault", clk);
-            (void)GpuClkWrite(a, clk >> 8, clk & 0xFF);
-        }
-    }
 
     /* Render-only: no sources and no children, and the firmware framebuffer
      * stays with Basic Display, which keeps the desktop up. */
@@ -913,13 +497,6 @@ static void StopGpu(MW_ADAPTER *A)
         A->TsadcVa = NULL;
     }
     A->GpuClkWanted = 0;
-    /* A clock above 600 MHz is allowed by this start's checks only: the
-     * next start (another package, the setting removed) may not allow it.
-     * The GPU is stopped: nothing runs, the write is made now. */
-    if (ClkHighNowOrSoon(A) && A->CruClkVa != NULL) {
-        A->ClkPending = MW_CLK_PENDING | MwClkVal(0, 2);
-        ClkApply(A);
-    }
     if (A->CruClkVa != NULL) {
         MmUnmapIoSpace(A->CruClkVa, PAGE_SIZE);
         A->CruClkVa = NULL;
@@ -1207,7 +784,7 @@ static NTSTATUS UmdAdapterInfo(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *In
     u.Ddi = MwSetting(A, L"UmdDdi", MW_UMD_DDI_D3D10_1);   /* 10_1 by default since 2026-11-25 */
     u.FeatureLevel = MwSetting(A, L"UmdFeatureLevel", 0xa000);
     u.Dxgi12 = MwSetting(A, L"UmdDxgi12", 0);
-    u.Video = MwSetting(A, L"UmdVideo", 2) & 0xFF;
+    u.Video = MwSetting(A, L"UmdVideo", 0) & 0xFF;
     /* The decoder's own switches ride above UmdVideo (MW_UMD_VIDEO_*),
      * only when it is on: with UmdVideo 0 the UMD gets 0, as before. */
     if (u.Video)
@@ -1262,37 +839,17 @@ C_ASSERT(DXGKQAITYPE_ADAPTERPERFDATA == MW_QAI_ADAPTERPERFDATA);
 C_ASSERT(DXGKQAITYPE_ADAPTERPERFDATA_CAPS == MW_QAI_ADAPTERPERFDATA_CAPS);
 C_ASSERT(DXGKQAITYPE_GPUVERSION == MW_QAI_GPUVERSION);
 
-/* The hotter of TSADC channels 3 and 5 (thermal_calc.h), through the
- * mapping GpuRailInit made once the CRU said the TSADC runs; no reading
- * without it (a read of a gated TSADC can be an SError). */
 int MwGpuTempMilliC(MW_ADAPTER *A, long *MilliC)
 {
-    PUCHAR ts = A->TsadcVa;
-
+    UNREFERENCED_PARAMETER(A);
     *MilliC = 0;
-    if (ts == NULL)
-        return 0;
-    return MwThermalHotter(READ_REGISTER_ULONG((PULONG)(ts + MW_TSADC_DATA(MW_THERMAL_CH_A))),
-                           READ_REGISTER_ULONG((PULONG)(ts + MW_TSADC_DATA(MW_THERMAL_CH_B))), MilliC);
+    return 0;
 }
 
-/* The GPU clock as the CRU has it now, in Hz; 0 when not known. */
 ULONG MwGpuClkHzNow(MW_ADAPTER *A)
 {
-    PHYSICAL_ADDRESS pa;
-    PUCHAR reg = A->CruClkVa;
-    ULONG v;
-
-    if (reg == NULL) {
-        pa.QuadPart = MW_CRU_CLKSEL165 & ~0xFFFu;
-        reg = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-        if (reg == NULL)
-            return 0;
-    }
-    v = READ_REGISTER_ULONG((PULONG)(reg + (MW_CRU_CLKSEL165 & 0xFFFu)));
-    if (reg != A->CruClkVa)
-        MmUnmapIoSpace(reg, PAGE_SIZE);
-    return (ULONG)MwPerfClkHz(v, MwGpuPll);
+    UNREFERENCED_PARAMETER(A);
+    return MW_UMS9230_GPU_HZ;
 }
 
 /* Zero the whole buffer, copy at most Size bytes of the answer. */
@@ -1318,15 +875,14 @@ static NTSTATUS MwQueryPerfData(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *I
          * firmware measured at boot (GpuRail) or GpuRailUv; this driver
          * never changes it. */
         DXGK_NODE_PERFDATA d;
-        ULONG oc = A->ThermOn ? GpuAllowedHz(A) : MW_GPU_MAX_HZ;
 
         if (!MwPerfNodeOk(in, MwNodeCount()))
             return STATUS_INVALID_PARAMETER;
         RtlZeroMemory(&d, sizeof(d));
         d.Frequency = MwGpuClkHzNow(A);
-        d.MaxFrequency = MwPerfBestHz(MW_GPU_MAX_HZ, MwGpuPll);
-        d.MaxFrequencyOC = MwPerfBestHz(oc, MwGpuPll);
-        d.Voltage = A->RailUv / 1000u;
+        d.MaxFrequency = MW_UMS9230_GPU_MAX_HZ;
+        d.MaxFrequencyOC = MW_UMS9230_GPU_MAX_HZ;
+        d.Voltage = 0;
         return PerfOut(Info, &d, sizeof(d), MW_PD_NODE_SIZE);
     }
     case MW_QAI_ADAPTERPERFDATA: {
@@ -1357,7 +913,7 @@ static NTSTATUS MwQueryPerfData(MW_ADAPTER *A, const DXGKARG_QUERYADAPTERINFO *I
 
         RtlZeroMemory(&d, sizeof(d));
         (void)RtlStringCbCopyW(d.BiosVersion, sizeof(d.BiosVersion), L"none (SoC GPU)");
-        (void)RtlStringCbCopyW(d.GpuArchitecture, sizeof(d.GpuArchitecture), L"Mali-G52 MC3 (Bifrost)");
+        (void)RtlStringCbCopyW(d.GpuArchitecture, sizeof(d.GpuArchitecture), L"Mali-G57 MC1 (Valhall)");
         return PerfOut(Info, &d, sizeof(d), MW_PD_GPUVERSION_SIZE);
     }
     }
@@ -1673,58 +1229,17 @@ static void Stats(MW_ADAPTER *A, MW_ESCAPE_STATS_DATA *D, UINT Size)
 
 /* ---- MW_ESCAPE_PERF ---- */
 
-/* The GPU clock as the CRU has it now (MW_ESCAPE_PERF_DATA.ClkSel165). A
- * read of a CRU register this driver already writes (GpuClkWrite). */
 static void GpuClkRead(mw_u32 *Raw, mw_u32 *Hz)
 {
-    PHYSICAL_ADDRESS pa;
-    PUCHAR reg;
-    ULONG v;
-
-    *Raw = *Hz = 0xFFFFFFFFu;
-    pa.QuadPart = MW_CRU_CLKSEL165 & ~0xFFFu;
-    reg = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-    if (reg == NULL)
-        return;
-    v = READ_REGISTER_ULONG((PULONG)(reg + (MW_CRU_CLKSEL165 & 0xFFFu)));
-    MmUnmapIoSpace(reg, PAGE_SIZE);
-    *Raw = v;
-    *Hz = MwGpuPll[(v >> 5) & 7] / ((v & 0x1F) + 1);
+    *Raw = 0;
+    *Hz = MW_UMS9230_GPU_HZ;
 }
 
-/* The TSADC's data registers, TSADC_DATA0..5 (TRM 19.4.2; the block the
- * firmware's ACPI thermal zones read, Thermal.asl in edk2-rk3576), through
- * the mapping GpuRailInit made once the CRU said the TSADC runs, or with
- * the setting PerfTemp 1 as before (a firmware from before the
- * thermal-safety work leaves the TSADC unclocked, and a read of an
- * unclocked block on this SoC can be an SError). */
 static void TempRead(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)
 {
-    PHYSICAL_ADDRESS pa;
-    PUCHAR reg;
-
+    UNREFERENCED_PARAMETER(A);
     D->TempValid = 0;
-    D->GpuClkThermalDrops = A->GpuClkThermalDrops;
-    if (A->TsadcVa != NULL) {
-        reg = A->TsadcVa;
-    } else {
-        if (MwSetting(A, L"PerfTemp", 0) != 1)
-            return;
-        pa.QuadPart = MW_TSADC_PA;
-        reg = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-        if (reg == NULL)
-            return;
-    }
-    for (ULONG n = 0; n < 6; n++) {
-        long t = 0;
-        D->TsadcCode[n] = READ_REGISTER_ULONG((PULONG)(reg + MW_TSADC_DATA(n)));
-        if (MwTsadcToMilliC(D->TsadcCode[n], &t)) {
-            D->TempMilliC[n] = (mw_s32)t;
-            D->TempValid |= 1u << n;
-        }
-    }
-    if (reg != A->TsadcVa)
-        MmUnmapIoSpace(reg, PAGE_SIZE);
+    D->GpuClkThermalDrops = 0;
 }
 
 static NTSTATUS EscapePerf(MW_ADAPTER *A, MW_ESCAPE_PERF_DATA *D)

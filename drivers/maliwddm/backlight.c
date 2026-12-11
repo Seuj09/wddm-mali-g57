@@ -52,14 +52,17 @@
  */
 #include "maliwddm.h"
 
-#define BL_VERSION              0x000
-#define BL_ENABLE               0x004
-#define BL_PERIOD               0x010
-#define BL_DUTY                 0x014
-#define BL_VERSION_MAJOR(v)     (((v) >> 24) & 0xFF)
-#define BL_ENABLE_RUNNING       0x3u            /* PWM_EN | PWM_CLK_EN */
-#define BL_ENABLE_COMMIT        0x00040004u     /* CTRL_UPDATE_EN, with its write mask */
+/* Unisoc UMS9230 MIPI DSI host (Infinix Smart 8 X6525, TD4160 panel,
+ * 12-bit DCS 0x51 brightness, max 4095, default boot brightness 0x0A5A = 65%). */
+#define DSI_PA                  0x31100000ULL
+#define DSI_GEN_HDR             0x6Cu
+#define DSI_GEN_PLD_DATA        0x70u
+#define DSI_CMD_MODE_STATUS     0x98u
+#define DSI_WDATA_FIFO_EMPTY    (1u << 3)
+#define DSI_CMD_FIFO_EMPTY      (1u << 5)
 #define BL_MAP_SIZE             0x1000u
+#define BL_DSI_MAX              4095u
+#define BL_DSI_DEFAULT_PCT      65u
 
 #define BL_LEVEL_MIN            10u
 #define BL_LEVEL_MAX            100u
@@ -76,15 +79,39 @@ static __inline void BlWrite(MW_ADAPTER *A, ULONG Off, ULONG V)
     WRITE_REGISTER_ULONG((volatile ULONG *)(A->BlVa + Off), V);
 }
 
-/* DUTY, committed. The period in progress runs out on the old duty or is
- * cut short on the new one, depending on when the block latches the shadow;
- * either way it is one period of 25 us, not a visible step. */
+static __inline ULONG BlRead(MW_ADAPTER *A, ULONG Off)
+{
+    return READ_REGISTER_ULONG((volatile ULONG *)(A->BlVa + Off));
+}
+
+/* Send 12-bit MIPI DCS 0x51 (Set Display Brightness) over Unisoc DSI host.
+ * Bounded FIFO poll so DPC/DISPATCH_LEVEL callers never stall long. */
 static void BlSetDuty(MW_ADAPTER *A, ULONG Duty)
 {
+    ULONG payload, st, i;
+
+    if (A->BlVa == NULL)
+        return;
+    if (Duty > BL_DSI_MAX)
+        Duty = BL_DSI_MAX;
     if (Duty == A->BlDuty)
         return;
-    BlWrite(A, BL_DUTY, Duty);
-    BlWrite(A, BL_ENABLE, BL_ENABLE_COMMIT);
+    for (i = 0; i < 200; i++) {
+        st = BlRead(A, DSI_CMD_MODE_STATUS);
+        if (st == 0xFFFFFFFFu)
+            return;
+        if ((st & (DSI_WDATA_FIFO_EMPTY | DSI_CMD_FIFO_EMPTY)) ==
+            (DSI_WDATA_FIFO_EMPTY | DSI_CMD_FIFO_EMPTY))
+            break;
+        KeStallExecutionProcessor(1);
+    }
+    if (i == 200)
+        return;
+    payload = 0x51u | (((Duty >> 8) & 0x0Fu) << 8) | ((Duty & 0xFFu) << 16);
+    BlWrite(A, DSI_GEN_PLD_DATA, payload);
+    KeMemoryBarrier();
+    BlWrite(A, DSI_GEN_HDR, 0x00000339u);
+    KeMemoryBarrier();
     A->BlDuty = Duty;
 }
 
@@ -284,50 +311,20 @@ NTSTATUS MwBacklightQueryInterface(MW_ADAPTER *A, PQUERY_INTERFACE Qi)
 
 /* ---- start, stop, power ---- */
 
-/* The second memory resource of GPU0, if there is one. */
-static BOOLEAN BlFindResource(MW_ADAPTER *A, PHYSICAL_ADDRESS *Pa, ULONG *Len)
-{
-    DXGK_DEVICE_INFO info;
-    ULONG seen = 0;
-
-    if (!NT_SUCCESS(A->Dxgk.DxgkCbGetDeviceInformation(A->Dxgk.DeviceHandle, &info)))
-        return FALSE;
-    PCM_RESOURCE_LIST list = info.TranslatedResourceList;
-    for (ULONG l = 0; list && l < list->Count; l++) {
-        PCM_PARTIAL_RESOURCE_LIST p = &list->List[l].PartialResourceList;
-        for (ULONG i = 0; i < p->Count; i++) {
-            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &p->PartialDescriptors[i];
-            if (d->Type != CmResourceTypeMemory)
-                continue;
-            if (++seen == 2) {
-                *Pa = d->u.Memory.Start;
-                *Len = d->u.Memory.Length;
-                return TRUE;
-            }
-        }
-    }
-    return FALSE;
-}
-
-/* Whether the firmware handed over a DSI panel (the resource is there),
- * before MwBacklightStart: for the HdmiHpd default (hpd.c). Nothing is
- * mapped or read. PASSIVE_LEVEL. */
+/* UMS9230 always drives an internal MIPI DSI panel. */
 BOOLEAN MwBacklightPresent(MW_ADAPTER *A)
 {
-    PHYSICAL_ADDRESS pa;
-    ULONG len = 0;
-
-    return BlFindResource(A, &pa, &len);
+    UNREFERENCED_PARAMETER(A);
+    return TRUE;
 }
 
-/* PASSIVE_LEVEL, from StartDevice. Registry trace: Backlight (1 found and
- * running, 0 none: an HDMI output), BacklightVersion, BacklightPeriod,
- * BacklightFirmwareLevel; Fail_Backlight with the reason when a resource was
- * there but the channel was not as the firmware should have left it. */
+/* PASSIVE_LEVEL, from StartDevice. Maps Unisoc UMS9230 MIPI DSI host
+ * (0x31100000) so display.c reports D3DKMDT_VOT_INTERNAL and Windows 11
+ * exposes the native Quick Settings / Settings brightness slider. */
 void MwBacklightStart(MW_ADAPTER *A)
 {
     PHYSICAL_ADDRESS pa;
-    ULONG len = 0, version, enable, period, duty;
+    ULONG status;
     PUCHAR va;
 
     KeInitializeSpinLock(&A->BlLock);
@@ -338,39 +335,27 @@ void MwBacklightStart(MW_ADAPTER *A)
     A->BlSmooth = TRUE;
     A->BlTick = BL_RAMP_TICKS;
 
-    if (!BlFindResource(A, &pa, &len)) {
+    if (MwSetting(A, L"Backlight", 1) == 0) {
         MwLog(A, L"Backlight", 0);
         return;
     }
-    if (len < 0x18) {
-        MwLog(A, L"Fail_Backlight", 1);
-        return;
-    }
+    pa.QuadPart = (LONGLONG)DSI_PA;
     va = (PUCHAR)MmMapIoSpaceEx(pa, BL_MAP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     if (va == NULL) {
         MwLog(A, L"Fail_Backlight", 2);
         return;
     }
-    version = READ_REGISTER_ULONG((volatile ULONG *)(va + BL_VERSION));
-    enable = READ_REGISTER_ULONG((volatile ULONG *)(va + BL_ENABLE));
-    period = READ_REGISTER_ULONG((volatile ULONG *)(va + BL_PERIOD));
-    duty = READ_REGISTER_ULONG((volatile ULONG *)(va + BL_DUTY));
-    MwLog(A, L"BacklightVersion", version);
-    MwLog(A, L"BacklightEnable", enable);
-    MwLog(A, L"BacklightPeriod", period);
-    MwLog(A, L"BacklightDuty", duty);
-    /* A PWM v4 channel, running, with a period: anything else and the
-     * resource is not what the firmware describes, and nothing is written. */
-    if (BL_VERSION_MAJOR(version) != 4 || (enable & BL_ENABLE_RUNNING) != BL_ENABLE_RUNNING ||
-        period == 0 || duty > period) {
+    status = READ_REGISTER_ULONG((volatile ULONG *)(va + DSI_CMD_MODE_STATUS));
+    MwLog(A, L"BacklightDsiStatus", status);
+    if (status == 0xFFFFFFFFu) {
         MmUnmapIoSpace(va, BL_MAP_SIZE);
         MwLog(A, L"Fail_Backlight", 3);
         return;
     }
-    A->BlPeriod = period;
-    A->BlDuty = duty;
-    A->BlTarget = duty;
-    A->BlLevel = BlClamp((ULONG)(((ULONG64)duty * 100 + period / 2) / period));
+    A->BlPeriod = BL_DSI_MAX;
+    A->BlLevel = BL_DSI_DEFAULT_PCT;
+    A->BlDuty = BlLevelDuty(A, A->BlLevel);
+    A->BlTarget = A->BlDuty;
     A->BlVa = va;
     MwLog(A, L"BacklightFirmwareLevel", A->BlLevel);
     MwLog(A, L"Backlight", 1);

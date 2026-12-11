@@ -102,7 +102,7 @@ ULONG MwWddmFallbackReason;     /* MW2_REASON_*: why this boot is 1.3 (m5test wd
 
 ULONG MwProbeWatchdog;
 ULONG MwProbeUart;
-ULONG64 MwProbeUartBase = 0x2AD40000ULL;
+ULONG64 MwProbeUartBase = 0ULL; /* Disabled on UMS9230 (no RK3576 UART0 at 0x2AD40000) */
 ULONG MwWddm2Shape = MW_SHAPE_PHYSICAL;
 ULONG MwWddm2Budget = 1;
 ULONG MwWddm2LocalBudget = 1;

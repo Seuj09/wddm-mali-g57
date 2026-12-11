@@ -87,10 +87,10 @@ OpenCL.dll         = 1 ; [opencl]
 %ProviderName% = Standard,NTARM64.10.0...16299,NTARM64.10.0...22000
 
 [Standard.NTARM64.10.0...22000]
-%MW.DeviceDesc% = MW_Inst,ACPI\RKCP7402
+%MW.DeviceDesc% = MW_Inst,ACPI\SPRD9091
 
 [Standard.NTARM64.10.0...16299]
-%MW.DeviceDesc% = MW_Inst_Win10,ACPI\RKCP7402
+%MW.DeviceDesc% = MW_Inst_Win10,ACPI\SPRD9091
 
 [MW_Inst]
 FeatureScore = F9
@@ -234,9 +234,9 @@ LoadOrderGroup = Video
 
 [Strings]
 ProviderName  = "wddm-mali-g52"
-DiskName      = "RK3576 Mali-G52 WDDM driver"
-MW.DeviceDesc = "Rockchip RK3576 Mali-G52 (WDDM)"
-MW.SvcDesc    = "RK3576 Mali-G52 WDDM driver"
+DiskName      = "UMS9230 Mali-G57 WDDM driver"
+MW.DeviceDesc = "Unisoc UMS9230 Mali-G57 (WDDM)"
+MW.SvcDesc    = "UMS9230 Mali-G57 WDDM driver"
 REG_DWORD     = 0x00010001
 REG_SZ        = 0x00000000
 REG_MULTI_SZ  = 0x00010000

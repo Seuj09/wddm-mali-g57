@@ -215,14 +215,19 @@ static void FillSignal(MW_ADAPTER *Dev, D3DKMDT_VIDEO_SIGNAL_INFO *S)
     S->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
-/* 60 Hz with +280/+45 blanking: for 1920x1080 that is exactly the CEA-861
- * timing (VIC 16: 2200x1125 total, 148.5 MHz), and something plausible
- * for other sizes. What there was before the EDID. */
+/* Default timing for UMS9230 MIPI DSI panel: 90 Hz (configurable via
+ * RefreshHz in Device Parameters, 30..120 Hz) with +280/+45 blanking.
+ * Exact integer pixel rate so FillSignal and EX_TIMER_HIGH_RESOLUTION
+ * VSync pace DWM cleanly at 90 Hz (11.111 ms). */
 static void TimingMadeUp(MW_ADAPTER *Dev)
 {
+    ULONG hz = MwSetting(Dev, L"RefreshHz", 90);
+    if (hz < 30 || hz > 120)
+        hz = 90;
     Dev->TimingTotalW = Dev->Fb.Width + 280;
     Dev->TimingTotalH = Dev->Fb.Height + 45;
-    Dev->TimingPixelRate = Dev->TimingTotalW * Dev->TimingTotalH * 60;
+    Dev->TimingPixelRate = Dev->TimingTotalW * Dev->TimingTotalH * hz;
+    MwLog(Dev, L"TimingRefreshHz", hz);
 }
 
 /* The first progressive detailed timing in the base block whose active

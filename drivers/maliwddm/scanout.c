@@ -159,6 +159,16 @@ static BOOLEAN WaitStatus(MW_ADAPTER *A, ULONG Mask, ULONG Want)
  * framebuffer is known. */
 void MwScanStart(MW_ADAPTER *A)
 {
+    /* UMS9230 has no Rockchip VOP2/IOMMU at 0x27D00000. Keep ScanReady FALSE
+     * so all flips use the UEFI GOP framebuffer copy path in command.c. */
+    A->ScanReady = FALSE;
+    A->ScanOn = 0;
+    A->ScanSetting = FALSE;
+    A->VopVa = NULL;
+    A->Scaled = FALSE;
+    MwLog(A, L"ScanOutSetting", 0);
+    return;
+#if 0
     PHYSICAL_ADDRESS lo = {0}, hi, vop;
     ULONG64 fb = (ULONG64)A->Fb.PhysicAddress.QuadPart;
     ULONG64 res = A->Hdmi.ResVa != NULL ? (ULONG64)A->Hdmi.ResPa.QuadPart : 0;
@@ -243,6 +253,7 @@ void MwScanStart(MW_ADAPTER *A)
 fail:
     MmFreeContiguousMemory(A->ScanTables);
     A->ScanTables = NULL;
+#endif
 }
 
 /* Back to the firmware framebuffer. Any IRQL. */
