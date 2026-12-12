@@ -566,7 +566,7 @@ struct _MW_ADAPTER {
      * to be turned on again when the adapter is back in D0, IOMMU faults
      * that turned it off (MwScanCheck), and the last primary refused for
      * its size, to compare with the framebuffer's. */
-    BOOLEAN ScanSetting, ScanResume;
+    BOOLEAN ScanSetting, ScanResume, CachedPrimary;
     ULONG ScanAutoOff;
     ULONG ScanLastW, ScanLastH, ScanLastPitch;
     /* Which way each flip went (MwSetVidPnSourceAddress): scanned out there,

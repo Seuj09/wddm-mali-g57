@@ -465,14 +465,15 @@ NTSTATUS MwDisplayStart(MW_ADAPTER *A)
     MwHpdSettings(A);
     if (A->Hdmi.Level >= 3)
         (void)MwHpdReserve(A);
+    A->CachedPrimary = MwSetting(A, L"CachedPrimary", 1) != 0;
+    MwLog(A, L"CachedPrimary", A->CachedPrimary);
     MwScanStart(A);
-    /* Only with scan-out set up and not at HdmiHpd 3 (Hdmi.Switch is decided
-     * later, in MwHpdStart; the level is known now): see "source modes". */
+    /* Native panel mode only on UMS9230 DPU r5p0 (no RK3576 Esmart scaler). */
     A->Scaled = FALSE;
     A->ScrW = A->Fb.Width;
     A->ScrH = A->Fb.Height;
     A->ScrHow = MW_SCL_IDENTITY;
-    A->ScaledModes = MwSetting(A, L"ScaledModes", 1) != 0 && A->ScanReady && A->Hdmi.Level < 3;
+    A->ScaledModes = FALSE;
     A->ModeCount = MwSclModes(A->Fb.Width, A->Fb.Height, A->EdidSize ? A->Edid : NULL, A->EdidSize,
                               A->ScaledModes, A->Modes, MW_SCL_MAX_MODES);
     MwLog(A, L"ScaledModes", A->ScaledModes);

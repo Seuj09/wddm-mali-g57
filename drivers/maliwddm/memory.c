@@ -305,12 +305,12 @@ static NTSTATUS NewAllocation(MW_ADAPTER *A, const MW_ALLOCATION_INFO *In, DXGK_
     Out->Flags.CpuVisible = TRUE;
     /* VidMm backs an allocation with write-combined pages unless told
      * otherwise, and the CPU reads those at about 100 MB/s: a 2560x1440
-     * present took 80 ms in the blt alone (2026-11-27). When hardware
-     * scan-out is unavailable (!A->ScanReady), CopyThread reads primary
-     * allocations on the CPU in ShowPrimary; backing them with cached pages
-     * (with DC CIVAC before ShowPrimary) cuts flip copy time ~7-10x and
-     * stops DRAM/CPU starvation during touch swipes. */
-    if (!A->ScanReady && (alloc->Flags & MW_ALLOC_PRIMARY))
+     * present took 80 ms in the blt alone (2026-11-27). On UMS9230, backing
+     * primaries with cached pages (with DC CIVAC before ShowPrimary) cuts
+     * fallback CPU copy time ~7-10x while remaining 100% coherent with GPU
+     * and DPU scan-out (BuildPaging1x cleans/invalidates on map, and
+     * ShowPrimary only reads so cache lines stay clean). */
+    if (A->CachedPrimary && (alloc->Flags & MW_ALLOC_PRIMARY))
         alloc->Flags |= MW_ALLOC_CACHED;
     if (alloc->Flags & MW_ALLOC_CACHED)
         Out->Flags.Cached = TRUE;

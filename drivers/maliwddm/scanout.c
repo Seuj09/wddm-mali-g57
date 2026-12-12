@@ -1,247 +1,220 @@
-/* Scan-out of a primary by the display controller, in place of the copy
- * to the firmware framebuffer (docs/PERF.md, stage 2).
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * scanout.c - Stage 4 Zero-Copy Hardware Scan-Out for Unisoc UMS9230 (qogirl6)
+ * DPU r5p0 (0x31000000) + IOMMU VAU (0x31000800).
  *
- * The RK3576's VOP2 takes one address for the window it shows, and a
- * primary's pages are wherever VidMm found them. The VOP2 has an IOMMU of
- * its own (two instances, 0x27d07e00 and 0x27d07f00, "rockchip,iommu-v2"),
- * so a primary gets a fixed range of IO addresses and its pages are entered
- * there when VidMm maps it, from the same page list the Mali's MMU is
- * given. The firmware framebuffer is entered at its own physical address,
- * so the picture the VOP2 is already showing survives the moment
- * translation is switched on, and the bugcheck screen and a hand-back have
- * something to return to.
- *
- * A flip is then two writes: ESMART0's address, and the port's "config
- * done". The window's size, stride and format are the firmware's and are
- * the primary's too, or the primary is not scanned out and is copied.
- *
- * The VOP2's own registers are only ever written here. On this SoC reading
- * them back has cost the HDMI signal before (in the firmware). The IOMMU's
- * registers are read, as Linux reads them.
- *
- * It is on from the start unless the ScanOut setting (a DWORD in Device
- * Parameters) is 0; MW_ESCAPE_SCANOUT turns it on and off while running.
- * Until 2026-11-21 it was off unless the setting was 1, so every flip on
- * a board nobody had run "m5test scan 5" on was a CPU copy: about 25 ms a
- * frame on the TaishanPi 3M's 800x1280 panel.
- *
- * Rotation does not stop it. The source mode, and so every shared
- * primary, keeps the panel's own size at every rotation and DWM draws the
- * desktop already turned into it (display.c), so a 90 or 270 degree
- * desktop is scanned out like an unturned one. The VOP2 itself cannot
- * turn a picture by 90 or 270 degrees: on the RK3576 the Esmart windows
- * can only mirror vertically and the Cluster windows only mirror
- * (rk3576_vop_win_data in mainline rockchip_vop2_reg.c). Only a primary of
- * the turned size would need that, and it is copied (MwFlipDegrees).
- *
- * If the IOMMU reports a fault while a primary is shown, MwScanCheck puts
- * the window back on the framebuffer and flips are copied from then on.
- *
- * Smaller source modes (ScaledModes, docs/DISPLAY-MODES.md). The window
- * scales: committing a source mode smaller than the firmware's sets
- * Esmart0's size, position and scaler for it (MwScanScale, values from
- * scale.h) and from then on the window reads that size, from the top left
- * of the framebuffer or from a primary of that size. So both ways of
- * putting a frame on the screen keep working unchanged: a flip of a
- * primary of that size is the same two writes (three when its stride is
- * not the framebuffer's), and the copy puts the picture where it always
- * did, in the top left corner, which is now what the window stretches.
- * The mode back at the firmware's size, the device stopping or handing
- * the display back, and D3, put the firmware's window back
- * (MwScanNativeWindow). At HdmiHpd 3 none of this runs: hdmi.c sets real
- * modes there. */
-
+ * Adapted from gahingwoo/wddm-mali-g52's RK3576 VOP2 scanout.c for UMS9230:
+ *   - UMS9230 DPU r5p0 shares a single 4 KiB page (0x31000000) with its
+ *     dedicated 1-level flat-table IOMMU VAU (0x31000800, 256 MiB IOVA window
+ *     0x30000000..0x3FFFFFFF).
+ *   - Because VAOR_BYPASS (bit 4 of VAU_CFG = 0x13) bypasses addresses outside
+ *     [0x30000000..0x3FFFFFFF], the UEFI framebuffer in DRAM (>= 0x80000000)
+ *     continues scanning out its physical address seamlessly when the IOMMU is
+ *     toggled on/off or when returning to BasicDisplay / bugcheck.
+ *   - Each mapped native-size primary gets a 1 MiB-aligned IOVA slot whose
+ *     pages are entered directly as raw 32-bit PFNs in the 256 KiB flat table.
+ *   - A zero-copy hardware flip is two register writes:
+ *       DPU_LAY0_ADDR0 (0x030) = P->ScanIova
+ *       DPU_CTRL       (0x004) = BIT_DPU_REG_UPDATE (1 << 2)
+ *   - SAFETY:
+ *       * Never uses RtlZeroMemory on MmNonCached (avoids ARM64 DC ZVA fault).
+ *       * Verifies live DPU Layer 0 + DPI mode + IOMMU VAU version read-only
+ *         before marking ScanReady = TRUE.
+ *       * Defaults to ScanOut = 0 on initial bring-up (using the fast cached
+ *         ShowPrimary path); enable live with `m5test scan 1` or persist with
+ *         `m5test scan 5`. Any IOMMU fault automatically falls back to A->Fb.
+ */
 #include "maliwddm.h"
 
-#define VOP_PA                  0x27D00000u
-#define VOP_SIZE                0x8000u
-#define VOP_CFG_DONE            0x0000u
-#define VOP_ESMART0_YRGB_MST    0x1814u
-#define VOP_MMU0                0x7E00u
-#define VOP_MMU1                0x7F00u
+/* UMS9230 DPU r5p0 + IOMMU VAU (qogirl6.dtsi, dpu_r5p0.c, sprd_iommuvau) */
+#define DPU_PA                  0x31000000ULL
+#define DPU_SIZE                0x1000u
 
-#define VMMU_DTE_ADDR            0x00
-#define VMMU_STATUS              0x04
-#define VMMU_COMMAND             0x08
-#define VMMU_INT_MASK            0x1C
-#define VMMU_AUTO_GATING         0x24
-#define VMMU_STATUS_PAGING       0x1u
-#define VMMU_STATUS_STALL        0x4u
-#define VMMU_CMD_ENABLE_PAGING   0
-#define VMMU_CMD_DISABLE_PAGING  1
-#define VMMU_CMD_ENABLE_STALL    2
-#define VMMU_CMD_DISABLE_STALL   3
-#define VMMU_CMD_ZAP_CACHE       4
-#define VMMU_CMD_PAGE_FAULT_DONE 5
-#define VMMU_PAGE_FAULT_ADDR    0x0C
-#define VMMU_STATUS_FAULT        0x2u
+#define DPU_VERSION             0x000u
+#define DPU_CTRL                0x004u
+#define DPU_CFG0                0x008u
+#define DPU_LAY0_ADDR0          0x030u
+#define DPU_LAY0_CTRL           0x040u
+#define DPU_LAY0_SIZE           0x044u
+#define DPU_LAY0_PITCH          0x048u
 
-/* IO addresses. DRAM starts at 0x40000000 on the RK3576, so the firmware
- * framebuffer, entered at its physical address, cannot be down here. */
-#define SCAN_IOVA_BASE          0x10000000u
-#define SCAN_PT_SPAN            0x00400000u     /* one page table: 4 MB */
-/* A slot is the framebuffer's size rounded up to whole page tables, so the
- * mode the firmware set decides it: 8 MB at 1920x1080, 16 at 2560x1440,
- * 36 at 3840x2160. Six of the largest end below 0x40000000. */
+#define BIT_DPU_REG_UPDATE      (1u << 2)
+#define BIT_DPU_IF_EDPI         (1u << 0)
+#define BIT_DPU_LAY_EN          (1u << 0)
+
+#define VAU_BASE                0x800u
+#define VAU_VER                 (VAU_BASE + 0x00u)
+#define VAU_CFG                 (VAU_BASE + 0x04u)
+#define VAU_UPDATE              (VAU_BASE + 0x08u)
+#define VAU_FIRST_PPN           (VAU_BASE + 0x10u)
+#define VAU_DEFAULT_PPN_RD      (VAU_BASE + 0x14u)
+#define VAU_DEFAULT_PPN_WR      (VAU_BASE + 0x18u)
+#define VAU_FIRST_VPN           (VAU_BASE + 0x1Cu)
+#define VAU_VPN_RANGE           (VAU_BASE + 0x20u)
+#define VAU_PT_UPDATE_QOS       (VAU_BASE + 0x34u)
+#define VAU_FAULT_RD_VA         (VAU_BASE + 0x54u)
+#define VAU_FAULT_INV_RD        (VAU_BASE + 0x5Cu)
+#define VAU_INT_EN              (VAU_BASE + 0xA0u)
+#define VAU_INT_CLR             (VAU_BASE + 0xA4u)
+#define VAU_INT_STS             (VAU_BASE + 0xA8u)
+#define VAU_INT_RAW             (VAU_BASE + 0xACu)
+
+/* VAU_CFG: BIT(4) VAOR_BYPASS | BIT(1) GATE_EN | BIT(0) MMU_EN */
+#define VAU_CFG_MMU_EN          (1u << 0)
+#define VAU_CFG_GATE_EN         (1u << 1)
+#define VAU_CFG_VAOR_BYPASS     (1u << 4)
+#define VAU_CFG_ENABLE_ALL      (VAU_CFG_VAOR_BYPASS | VAU_CFG_GATE_EN | VAU_CFG_MMU_EN)
+#define VAU_FAULT_MASK          0xFFu
+
+/* 256 MiB IOVA window strictly below UMS9230 DRAM (0x80000000) */
+#define SCAN_IOVA_BASE          0x30000000u
+#define SCAN_IOVA_SIZE          0x10000000u     /* 256 MiB */
+#define SCAN_PT_ENTRIES         (SCAN_IOVA_SIZE >> PAGE_SHIFT) /* 65536 */
+#define SCAN_PT_BYTES           (SCAN_PT_ENTRIES * sizeof(ULONG)) /* 256 KiB */
+#define SCAN_ALLOC_BYTES        (SCAN_PT_BYTES + PAGE_SIZE)       /* +4 KiB fault guard page */
+#define SCAN_SLOT_ALIGN         0x00100000u     /* 1 MiB */
 #define SCAN_SLOT_BYTES         (A->ScanSlotBytes)
 #define SCAN_SLOT_PAGES         (SCAN_SLOT_BYTES >> PAGE_SHIFT)
-#define SCAN_TABLES             (A->ScanTablesTotal)
-#define SCAN_SLOT_MAX           0x04000000u     /* 64 MB */
+#define SCAN_SLOT_MAX           0x02000000u     /* 32 MiB */
 
 static __inline void W(MW_ADAPTER *A, ULONG Off, ULONG V)
 {
-    WRITE_REGISTER_ULONG((PULONG)(A->VopVa + Off), V);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(A->VopVa + Off), V);
 }
 
 static __inline ULONG R(MW_ADAPTER *A, ULONG Off)
 {
-    return READ_REGISTER_ULONG((PULONG)(A->VopVa + Off));
+    return READ_REGISTER_ULONG((volatile ULONG *)(A->VopVa + Off));
 }
 
-/* The v2 entry: bits 31:12 of the address in place, 35:32 in 11:8, 39:36
- * in 7:4 (rk_mk_dte_v2 in Linux). */
-static ULONG Entry(ULONG64 Pa, ULONG Flags)
+static __inline void WritePte(MW_ADAPTER *A, ULONG EntryIdx, ULONG Pfn)
 {
-    return (ULONG)(Pa & 0xFFFFF000u) | (ULONG)((Pa >> 32) & 0xF) << 8 | (ULONG)((Pa >> 36) & 0xF) << 4 | Flags;
-}
-
-static PULONG Table(MW_ADAPTER *A, ULONG Index)
-{
-    return (PULONG)((PUCHAR)A->ScanTables + (SIZE_T)Index * PAGE_SIZE);
-}
-
-/* The page table for an IO address, entered in the directory on first use. */
-static PULONG TableFor(MW_ADAPTER *A, ULONG Iova)
-{
-    PULONG dt = Table(A, 0);
-    ULONG d = Iova >> 22;
-
-    if ((dt[d] & 1) == 0) {
-        if (A->ScanTablesUsed >= SCAN_TABLES)
-            return NULL;
-        dt[d] = Entry((ULONG64)A->ScanTablesPa.QuadPart + (ULONG64)A->ScanTablesUsed * PAGE_SIZE, 1);
-        A->ScanTablesUsed++;
-    }
-    return (PULONG)((PUCHAR)A->ScanTables +
-                    (SIZE_T)(((ULONG64)(dt[d] & 0xFFFFF000u) - (ULONG64)A->ScanTablesPa.QuadPart)));
-}
-
-static BOOLEAN Enter(MW_ADAPTER *A, ULONG Iova, ULONG64 Pa)
-{
-    PULONG pt = TableFor(A, Iova);
-
-    if (pt == NULL)
-        return FALSE;
-    pt[(Iova >> 12) & 0x3FF] = Entry(Pa, 0x2 | 0x1);    /* readable, valid */
-    return TRUE;
+    WRITE_REGISTER_ULONG((volatile ULONG *)A->ScanTables + EntryIdx, Pfn);
 }
 
 static void Zap(MW_ADAPTER *A)
 {
     KeMemoryBarrier();
-    if (A->ScanPaging) {
-        W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_ZAP_CACHE);
-        W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_ZAP_CACHE);
+    if (A->ScanPaging && A->VopVa != NULL) {
+        W(A, VAU_UPDATE, 0xFFFFFFFFu);
+        KeMemoryBarrier();
     }
 }
 
-static BOOLEAN WaitStatus(MW_ADAPTER *A, ULONG Mask, ULONG Want)
-{
-    for (int i = 0; i < 200; i++) {
-        if ((R(A, VOP_MMU0 + VMMU_STATUS) & Mask) == Want && (R(A, VOP_MMU1 + VMMU_STATUS) & Mask) == Want)
-            return TRUE;
-        KeStallExecutionProcessor(50);
-    }
-    return FALSE;
-}
-
-/* Tables only; no register is touched. PASSIVE_LEVEL, after the
- * framebuffer is known. */
+/* PASSIVE_LEVEL, from MwDisplayStart. Probes UMS9230 DPU r5p0 + IOMMU VAU
+ * read-only and prepares the flat page table without altering live scan-out. */
 void MwScanStart(MW_ADAPTER *A)
 {
-    /* UMS9230 has no Rockchip VOP2/IOMMU at 0x27D00000. Keep ScanReady FALSE
-     * so all flips use the UEFI GOP framebuffer copy path in command.c. */
-    A->ScanReady = FALSE;
-    A->ScanOn = 0;
-    A->ScanSetting = FALSE;
-    A->VopVa = NULL;
-    A->Scaled = FALSE;
-    MwLog(A, L"ScanOutSetting", 0);
-    return;
-#if 0
-    PHYSICAL_ADDRESS lo = {0}, hi, vop;
+    PHYSICAL_ADDRESS lo = {0}, hi, dpu;
+    ULONG ver, cfg0, layAddr, layCtrl, laySize, layPitch, mmuVer, mmuCfg;
     ULONG64 fb = (ULONG64)A->Fb.PhysicAddress.QuadPart;
-    ULONG64 res = A->Hdmi.ResVa != NULL ? (ULONG64)A->Hdmi.ResPa.QuadPart : 0;
-    /* UsbcDp: DP's own framebuffer, entered the same way (hpd.c MwHpdReserve). */
-    ULONG64 dpr = A->Hdmi.Dp.ResVa != NULL ? (ULONG64)A->Hdmi.Dp.ResPa.QuadPart : 0;
-    SIZE_T dprBytes = A->Hdmi.Dp.ResBytes;
-    SIZE_T n;
+    ULONG protPfn, i;
 
     A->ScanReady = FALSE;
-    A->Win0Mst = VOP_ESMART0_YRGB_MST;
-    A->Win0Cfg = 0x00018001;
-    /* HdmiExtend: room for both sources' primaries (DWM keeps three or so
-     * per source). Without it the six there always were. */
-    A->ScanSlotCount = (A->Hdmi.ExtendSetting || A->Hdmi.Dp.Setting) && A->Hdmi.Level >= 3 ? MW_SCAN_SLOTS_MAX
-                                                                                             : MW_SCAN_SLOTS;
-    if (A->FbVa == NULL || A->FbSize == 0 || fb < 0x40000000ull || fb + A->FbSize > 0x100000000ull)
-        return;
-    if (res != 0 && (res < 0x40000000ull || res + A->Hdmi.ResBytes > 0x100000000ull))
-        res = 0;
-    if (dpr != 0 && (dpr < 0x40000000ull || dpr + dprBytes > 0x100000000ull))
-        dpr = 0;
-    A->ScanSlotBytes = (ULONG)((A->FbSize + SCAN_PT_SPAN - 1) & ~((SIZE_T)SCAN_PT_SPAN - 1));
-    /* HdmiHpd level 3 (hpd.c): the driver's own framebuffer is entered at its
-     * address like the firmware's, and a slot must hold a primary of its
-     * size. Without it (res 0) this is what it always was. */
-    if (res != 0) {
-        ULONG r = (ULONG)((A->Hdmi.ResBytes + SCAN_PT_SPAN - 1) & ~((SIZE_T)SCAN_PT_SPAN - 1));
-        if (r > A->ScanSlotBytes)
-            A->ScanSlotBytes = r;
-    }
-    if (dpr != 0) {
-        ULONG r = (ULONG)((dprBytes + SCAN_PT_SPAN - 1) & ~((SIZE_T)SCAN_PT_SPAN - 1));
-        if (r > A->ScanSlotBytes)
-            A->ScanSlotBytes = r;
-    }
-    if (A->ScanSlotBytes > SCAN_SLOT_MAX)
-        return;
-    A->ScanTablesTotal = 1 + (ULONG)(((fb + A->FbSize - 1) >> 22) - (fb >> 22) + 1) +
-                         A->ScanSlotCount * (A->ScanSlotBytes / SCAN_PT_SPAN);
-    if (res != 0)
-        A->ScanTablesTotal += (ULONG)(((res + A->Hdmi.ResBytes - 1) >> 22) - (res >> 22) + 1);
-    if (dpr != 0)
-        A->ScanTablesTotal += (ULONG)(((dpr + dprBytes - 1) >> 22) - (dpr >> 22) + 1);
-    hi.QuadPart = 0xFFFFFFFFll;
-    n = (SIZE_T)SCAN_TABLES * PAGE_SIZE;
-    A->ScanTables = MmAllocateContiguousMemorySpecifyCache(n, lo, hi, lo, MmNonCached);
-    if (A->ScanTables == NULL)
-        return;
-    RtlZeroMemory(A->ScanTables, n);
-    A->ScanTablesPa = MmGetPhysicalAddress(A->ScanTables);
-    A->ScanTablesUsed = 1;                      /* the directory */
-    for (ULONG64 p = fb & ~0xFFFull; p < fb + A->FbSize; p += PAGE_SIZE)
-        if (!Enter(A, (ULONG)p, p))
-            goto fail;
-    for (ULONG64 p = res; res != 0 && p < res + A->Hdmi.ResBytes; p += PAGE_SIZE)
-        if (!Enter(A, (ULONG)p, p))
-            goto fail;
-    for (ULONG64 p = dpr; dpr != 0 && p < dpr + dprBytes; p += PAGE_SIZE)
-        if (!Enter(A, (ULONG)p, p))
-            goto fail;
-    vop.QuadPart = VOP_PA;
-    A->VopVa = (PUCHAR)MmMapIoSpaceEx(vop, VOP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-    if (A->VopVa == NULL)
-        goto fail;
-    for (int i = 0; i < MW_SCAN_SLOTS_MAX; i++)
-        A->ScanSlot[i] = NULL;
-    A->ScanReady = TRUE;
+    A->ScanOn = 0;
+    A->ScanPaging = FALSE;
+    A->ScanShowing = FALSE;
+    A->ScanSetting = FALSE;
+    A->VopVa = NULL;
+    A->ScanTables = NULL;
     A->Scaled = FALSE;
-    A->WinVir = A->Fb.Pitch / 4;
+    A->ScanSlotCount = MW_SCAN_SLOTS;
+
+    if (A->FbVa == NULL || A->FbSize == 0) {
+        MwLog(A, L"Fail_DpuScan", 1);
+        return;
+    }
+
+    dpu.QuadPart = (LONGLONG)DPU_PA;
+    A->VopVa = (PUCHAR)MmMapIoSpaceEx(dpu, DPU_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    if (A->VopVa == NULL) {
+        MwLog(A, L"Fail_DpuScan", 2);
+        return;
+    }
+
+    /* Read-only hardware fingerprint */
+    ver      = R(A, DPU_VERSION);
+    cfg0     = R(A, DPU_CFG0);
+    layAddr  = R(A, DPU_LAY0_ADDR0);
+    layCtrl  = R(A, DPU_LAY0_CTRL);
+    laySize  = R(A, DPU_LAY0_SIZE);
+    layPitch = R(A, DPU_LAY0_PITCH);
+    mmuVer   = R(A, VAU_VER);
+    mmuCfg   = R(A, VAU_CFG);
+
+    MwLog(A, L"DpuVer", ver);
+    MwLog(A, L"DpuCfg0", cfg0);
+    MwLog(A, L"DpuLay0Addr", layAddr);
+    MwLog(A, L"DpuLay0Ctrl", layCtrl);
+    MwLog(A, L"DpuLay0Size", laySize);
+    MwLog(A, L"DpuLay0Pitch", layPitch);
+    MwLog(A, L"DpuMmuVer", mmuVer);
+    MwLog(A, L"DpuMmuCfg", mmuCfg);
+
+    /* Strict hardware invariants before enabling zero-copy scan-out support */
+    if (ver == 0 || ver == 0xFFFFFFFFu) {
+        MwLog(A, L"Fail_DpuScan", 3);
+        goto fail_unmap;
+    }
+    if (layAddr != A->Fb.PhysicAddress.LowPart || (layCtrl & BIT_DPU_LAY_EN) == 0) {
+        MwLog(A, L"Fail_DpuScan", 4);
+        goto fail_unmap;
+    }
+    if ((cfg0 & BIT_DPU_IF_EDPI) != 0) {
+        /* Command-mode EDPI needs DPU_RUN per frame; keep copy path */
+        MwLog(A, L"Fail_DpuScan", 5);
+        goto fail_unmap;
+    }
+    if (((mmuVer >> 8) & 0xFFu) != 1u) {
+        /* Not SPRD_IOMMU_VAU */
+        MwLog(A, L"Fail_DpuScan", 6);
+        goto fail_unmap;
+    }
+    if ((mmuCfg & VAU_CFG_MMU_EN) != 0) {
+        /* IOMMU already active; do not hijack */
+        MwLog(A, L"Fail_DpuScan", 7);
+        goto fail_unmap;
+    }
+    if (fb < (ULONG64)(SCAN_IOVA_BASE + SCAN_IOVA_SIZE) || fb > 0xFFFFFFFFULL) {
+        /* Framebuffer must be 32-bit physical outside [0x30000000..0x3FFFFFFF] */
+        MwLog(A, L"Fail_DpuScan", 8);
+        goto fail_unmap;
+    }
+
+    A->ScanSlotBytes = (ULONG)((A->FbSize + SCAN_SLOT_ALIGN - 1) & ~((SIZE_T)SCAN_SLOT_ALIGN - 1));
+    if (A->ScanSlotBytes == 0 || A->ScanSlotBytes > SCAN_SLOT_MAX ||
+        (ULONG64)A->ScanSlotCount * A->ScanSlotBytes > SCAN_IOVA_SIZE) {
+        MwLog(A, L"Fail_DpuScan", 9);
+        goto fail_unmap;
+    }
+
+    hi.QuadPart = 0xFFFFFFFFLL;
+    A->ScanTables = MmAllocateContiguousMemorySpecifyCache(SCAN_ALLOC_BYTES, lo, hi, lo, MmNonCached);
+    if (A->ScanTables == NULL) {
+        MwLog(A, L"Fail_DpuScan", 10);
+        goto fail_unmap;
+    }
+    A->ScanTablesPa = MmGetPhysicalAddress(A->ScanTables);
+
+    /* Zero guard page + pre-fill all 65536 PTEs with guard PFN using explicit
+     * 32-bit MMIO writes (NEVER RtlZeroMemory/memset on ARM64 MmNonCached!). */
+    protPfn = (ULONG)((A->ScanTablesPa.QuadPart + SCAN_PT_BYTES) >> PAGE_SHIFT);
+    for (i = 0; i < (PAGE_SIZE / sizeof(ULONG)); i++)
+        WritePte(A, SCAN_PT_ENTRIES + i, 0);
+    for (i = 0; i < SCAN_PT_ENTRIES; i++)
+        WritePte(A, i, protPfn);
+    KeMemoryBarrier();
+
+    for (i = 0; i < MW_SCAN_SLOTS_MAX; i++)
+        A->ScanSlot[i] = NULL;
+
+    A->ScanReady = TRUE;
+    MwLog(A, L"DpuScanEligible", 1);
     MwLog(A, L"ScanSlotBytes", A->ScanSlotBytes);
-    /* On from the start unless the setting says 0 (m5test scan 4, or
-     * reg add ... /v ScanOut /d 0). */
-    A->ScanSetting = MwSetting(A, L"ScanOut", 1) != 0;
+
+    /* Safe default = 0 until verified live via `m5test scan 1` (or persisted
+     * via `m5test scan 5` / ScanOut = 1 in Device Parameters). */
+    A->ScanSetting = MwSetting(A, L"ScanOut", 0) != 0;
     MwLog(A, L"ScanOutSetting", A->ScanSetting);
     if (A->ScanSetting) {
         MW_ESCAPE_SCANOUT_DATA d = {0};
@@ -250,33 +223,29 @@ void MwScanStart(MW_ADAPTER *A)
         MwLog(A, L"ScanOutAtStart", d.Status);
     }
     return;
-fail:
-    MmFreeContiguousMemory(A->ScanTables);
-    A->ScanTables = NULL;
-#endif
+
+fail_unmap:
+    MwLog(A, L"DpuScanEligible", 0);
+    MwLog(A, L"ScanOutSetting", 0);
+    if (A->VopVa != NULL) {
+        MmUnmapIoSpace(A->VopVa, DPU_SIZE);
+        A->VopVa = NULL;
+    }
 }
 
-/* Back to the firmware framebuffer. Any IRQL. */
+/* Point DPU Layer 0 back to the physical UEFI framebuffer. Any IRQL. */
 void MwScanToFb(MW_ADAPTER *A)
 {
-    if (!A->ScanReady || !A->ScanShowing || A->Hdmi.Busy || A->Hdmi.Hold)
+    if (!A->ScanReady || !A->ScanShowing || A->VopVa == NULL || A->Hdmi.Busy || A->Hdmi.Hold)
         return;
-    if (!A->Hdmi.Switch && A->WinVir != A->Fb.Pitch / 4) {
-        A->WinVir = A->Fb.Pitch / 4;
-        W(A, MW_ESMART0_VIR, A->WinVir);
-    }
-    /* Source 0's window: Esmart0 on VP0 unless HdmiExtend has the panel,
-     * source 0's, on VP2. */
-    W(A, A->Win0Mst, A->Fb.PhysicAddress.LowPart);
-    W(A, VOP_CFG_DONE, A->Win0Cfg);
+    W(A, DPU_LAY0_ADDR0, A->Fb.PhysicAddress.LowPart);
+    KeMemoryBarrier();
+    W(A, DPU_CTRL, BIT_DPU_REG_UPDATE);
+    KeMemoryBarrier();
     A->ScanShowing = FALSE;
     A->ScanToFbs++;
-    if (A->Hdmi.Switch)
-        MwHpdBlackEvent(A, 0x20 | A->Hdmi.ToFbFrom);    /* window off a primary, onto A->Fb */
 }
 
-/* Would a flip to this allocation be scanned out? Not if the driver has to
- * turn it (MwFlipDegrees): the window cannot rotate, and the copy does. */
 ULONG MwScanWhy(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
     if (!A->ScanOn || !A->ScanPaging)
@@ -285,12 +254,7 @@ ULONG MwScanWhy(MW_ADAPTER *A, MW_ALLOCATION *P)
         return MW_SCAN_WHY_NOT_MAPPED;
     if (MwFlipDegrees(A, P) != 0)
         return MW_SCAN_WHY_ROTATED;
-    if (A->Hdmi.Switch && (P->Width != A->Fb.Width || P->Height != A->Fb.Height || P->Pitch != A->Fb.Pitch))
-        return MW_SCAN_WHY_SIZE;
-    /* Smaller source modes: only a primary of the size the window reads
-     * now. Without them only primaries of the firmware's size are entered
-     * (MwScanMap), which is the same condition. */
-    if (!A->Hdmi.Switch && A->ScaledModes && (P->Width != MwScrW(A) || P->Height != MwScrH(A)))
+    if (P->Width != A->Fb.Width || P->Height != A->Fb.Height || P->Pitch != A->Fb.Pitch)
         return MW_SCAN_WHY_SIZE;
     return 0;
 }
@@ -300,63 +264,49 @@ BOOLEAN MwScanUsable(MW_ADAPTER *A, MW_ALLOCATION *P)
     return MwScanWhy(A, P) == 0;
 }
 
-/* From the vsync DPC, every few vsyncs: an IOMMU fault while a primary is
- * shown means the window reads pages that are not entered, and the
- * display stalls on every one of them. The window goes back to the
- * framebuffer, which is always entered, the faults are acknowledged as
- * MwScanSet does, and flips are copied until scan-out is turned on again.
- * Only the IOMMU's registers are read. Any IRQL. */
+/* Periodic fault check from VsyncDpc (every 8th vsync). On any IOMMU fault,
+ * immediately returns DPU Layer 0 to the physical UEFI framebuffer and falls
+ * back to the fast cached copy path. Any IRQL. */
 void MwScanCheck(MW_ADAPTER *A)
 {
-    BOOLEAN fault = FALSE;
-    ULONG addr = 0;
+    ULONG raw, addr;
 
-    if (!A->ScanReady || !A->ScanPaging || !A->ScanOn)
+    if (!A->ScanReady || !A->ScanPaging || !A->ScanOn || A->VopVa == NULL)
         return;
-    for (ULONG m = VOP_MMU0; m <= VOP_MMU1; m += VOP_MMU1 - VOP_MMU0)
-        if (R(A, m + VMMU_STATUS) & VMMU_STATUS_FAULT) {
-            fault = TRUE;
-            addr = R(A, m + VMMU_PAGE_FAULT_ADDR);
-        }
-    if (!fault)
+    raw = R(A, VAU_INT_RAW);
+    if ((raw & VAU_FAULT_MASK) == 0)
         return;
+
+    addr = R(A, VAU_FAULT_INV_RD);
+    if (addr == 0)
+        addr = R(A, VAU_FAULT_RD_VA);
+
     InterlockedExchange(&A->ScanOn, 0);
-    A->Hdmi.ToFbFrom = 5;
     MwScanToFb(A);
-    MwScan2ToFb(A);
-    /* The rest of the frame being read can fault again before the window
-     * moves: acknowledge for a little while, about a millisecond. */
-    for (int i = 0; i < 64; i++) {
-        for (ULONG m = VOP_MMU0; m <= VOP_MMU1; m += VOP_MMU1 - VOP_MMU0)
-            if (R(A, m + VMMU_STATUS) & VMMU_STATUS_FAULT) {
-                W(A, m + VMMU_COMMAND, VMMU_CMD_ZAP_CACHE);
-                W(A, m + VMMU_COMMAND, VMMU_CMD_PAGE_FAULT_DONE);
-            }
-        KeStallExecutionProcessor(20);
-    }
+    W(A, VAU_INT_CLR, VAU_FAULT_MASK);
+    W(A, VAU_UPDATE, 0xFFFFFFFFu);
+    KeMemoryBarrier();
+
     A->ScanFaults++;
     A->ScanFaultAddr = addr;
     A->ScanAutoOff++;
 }
 
-/* An IOMMU instance's status (0 or 1), and its last page fault address;
- * read as MwScanCheck reads them. 0xFFFFFFFF without scan-out set up. For
- * the HDMI hot-plug trace (hpd.c). Any IRQL. */
 ULONG MwScanMmuStatus(MW_ADAPTER *A, ULONG Which, ULONG *FaultAddr)
 {
-    ULONG m = Which ? VOP_MMU1 : VOP_MMU0;
-
     *FaultAddr = 0;
     if (!A->ScanReady || A->VopVa == NULL)
         return 0xFFFFFFFFu;
-    *FaultAddr = R(A, m + VMMU_PAGE_FAULT_ADDR);
-    return R(A, m + VMMU_STATUS);
+    if (Which == 0) {
+        *FaultAddr = R(A, VAU_FAULT_INV_RD);
+        return R(A, VAU_CFG);
+    }
+    *FaultAddr = R(A, VAU_FAULT_RD_VA);
+    return R(A, VAU_INT_RAW);
 }
 
-/* The adapter leaving D0 (shutdown, restart, sleep): the window on the
- * framebuffer and translation off, so that whatever runs next finds the
- * VOP2 reading physical addresses again; back on when it returns to D0 if
- * it was on. PASSIVE_LEVEL. */
+/* On D3/shutdown/restart/bugcheck: point Layer 0 back to physical UEFI FB and
+ * disable IOMMU translation cleanly. PASSIVE_LEVEL. */
 void MwScanPower(MW_ADAPTER *A, BOOLEAN On)
 {
     MW_ESCAPE_SCANOUT_DATA d = {0};
@@ -364,220 +314,81 @@ void MwScanPower(MW_ADAPTER *A, BOOLEAN On)
     if (!A->ScanReady)
         return;
     if (!On) {
-        /* A smaller source mode: the firmware's window while in D3, the
-         * scaled one back at D0. */
-        A->SclResume = A->Scaled;
-        MwScanNativeWindow(A);
         if (A->ScanOn || A->ScanPaging) {
             A->ScanResume = A->ScanOn != 0;
             d.Mode = 2;
             MwScanSet(A, &d);
         }
-    } else {
-        if (A->SclResume) {
-            A->SclResume = FALSE;
-            (void)MwScanScale(A, A->ScrW, A->ScrH, A->ScrHow);
-        }
-        if (A->ScanResume) {
-            A->ScanResume = FALSE;
-            d.Mode = 1;
-            MwScanSet(A, &d);
-        }
+    } else if (A->ScanResume) {
+        A->ScanResume = FALSE;
+        d.Mode = 1;
+        MwScanSet(A, &d);
     }
 }
 
-/* A flip: point the window at the primary. Called at the level
- * SetVidPnSourceAddress is. */
+/* Zero-copy hardware flip: two writes to UMS9230 DPU r5p0. Any IRQL. */
 BOOLEAN MwScanFlip(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
-    if (!MwScanUsable(A, P) || A->Hdmi.Busy || A->Hdmi.Hold)
+    if (!MwScanUsable(A, P) || A->VopVa == NULL || A->Hdmi.Busy || A->Hdmi.Hold)
         return FALSE;
-    /* A primary of a smaller source mode has a stride of its own. One of
-     * the firmware's size has the framebuffer's, and nothing is written. */
-    if (!A->Hdmi.Switch) {
-        ULONG vir = (P->Pitch ? P->Pitch : P->Width * 4) / 4;
-        if (vir != A->WinVir) {
-            A->WinVir = vir;
-            W(A, MW_ESMART0_VIR, vir);
-        }
-        if (A->Scaled)
-            A->SclFlips++;
-    }
-    W(A, A->Win0Mst, P->ScanIova);
-    W(A, VOP_CFG_DONE, A->Win0Cfg);
+    W(A, DPU_LAY0_ADDR0, P->ScanIova);
+    KeMemoryBarrier();
+    W(A, DPU_CTRL, BIT_DPU_REG_UPDATE);
+    KeMemoryBarrier();
     A->ScanShowing = TRUE;
     A->ScanFlips++;
     return TRUE;
 }
 
-/* ---- HdmiExtend: source 1 (hpd.c has its state, dual_calc.h the windows) ----
- *
- * The same two writes as a flip of source 0, to the window source 1 is
- * shown through: Esmart0 on VP0 when it is HDMI's, Esmart1 on VP2 when it
- * is the panel's. A primary is scanned out only at the size and stride of
- * source 1's framebuffer, which is its committed mode. */
+/* Source 1 (HdmiExtend) stubs: UMS9230 panel is single-output internal DSI. */
 ULONG MwScan2Why(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
-    const MW_SRC2 *s = &A->Hdmi.S2;
-
-    if (!A->ScanOn || !A->ScanPaging || s->WinMst == 0)
-        return MW_SCAN_WHY_OFF;
-    if (P == NULL || P->ScanIova == 0 || !P->Mapped)
-        return MW_SCAN_WHY_NOT_MAPPED;
-    if (P->Width != s->FbW || P->Height != s->FbH || P->Pitch != s->FbPitch)
-        return MW_SCAN_WHY_SIZE;
-    return 0;
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(P);
+    return MW_SCAN_WHY_OFF;
 }
 
-/* At the level SetVidPnSourceAddress is. */
 BOOLEAN MwScan2Flip(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
-    MW_SRC2 *s = &A->Hdmi.S2;
-
-    if (MwScan2Why(A, P) != 0 || A->Hdmi.Busy || A->Hdmi.Hold)
-        return FALSE;
-    W(A, s->WinMst, P->ScanIova);
-    W(A, VOP_CFG_DONE, s->WinCfg);
-    s->Showing = TRUE;
-    s->ScanFlips++;
-    return TRUE;
-}
-
-/* Source 1's window back on its framebuffer. Any IRQL. */
-void MwScan2ToFb(MW_ADAPTER *A)
-{
-    MW_SRC2 *s = &A->Hdmi.S2;
-
-    if (!A->Hdmi.Extend || !A->ScanReady || !s->Showing || s->WinMst == 0 || A->Hdmi.Busy || A->Hdmi.Hold)
-        return;
-    W(A, s->WinMst, s->FbPa.LowPart);
-    W(A, VOP_CFG_DONE, s->WinCfg);
-    s->Showing = FALSE;
-    s->ToFbs++;
-}
-
-/* A window onto a framebuffer whatever it showed, for a commit that has
- * just given a source its target (hpd.c). PASSIVE_LEVEL, flips held off. */
-void MwScanWinToFb(MW_ADAPTER *A, ULONG Mst, ULONG Cfg, ULONG Pa)
-{
-    if (A->VopVa == NULL || Mst == 0)
-        return;
-    W(A, Mst, Pa);
-    W(A, VOP_CFG_DONE, Cfg);
-}
-
-/* A primary of one of the smaller source modes, with a stride Esmart0 can
- * take (whole 32-bit words, VIR is 16 bits of them). */
-static BOOLEAN ScaledPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
-{
-    ULONG pitch = P->Pitch ? P->Pitch : P->Width * 4;
-
-    if (!A->ScaledModes || P->Width == 0 || P->Height == 0 || (pitch & 3) || pitch < P->Width * 4 ||
-        pitch / 4 > 0xFFFF)
-        return FALSE;
-    for (ULONG i = 1; i < A->ModeCount; i++)
-        if (A->Modes[i].W == P->Width && A->Modes[i].H == P->Height)
-            return TRUE;
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(P);
     return FALSE;
 }
 
-/* Esmart0's size, position and scaler, and the window onto the
- * framebuffer, in one commit. */
-static void WriteWindow(MW_ADAPTER *A, const MW_SCL_WIN *Win)
+void MwScan2ToFb(MW_ADAPTER *A)
 {
-    A->WinVir = A->Fb.Pitch / 4;
-    W(A, MW_ESMART0_VIR, A->WinVir);
-    W(A, VOP_ESMART0_YRGB_MST, A->Fb.PhysicAddress.LowPart);
-    W(A, MW_ESMART0_ACT_INFO, Win->ActInfo);
-    W(A, MW_ESMART0_DSP_INFO, Win->DspInfo);
-    W(A, MW_ESMART0_DSP_ST, Win->DspSt);
-    W(A, MW_ESMART0_SCL_FACTOR, Win->SclFactor);
-    W(A, MW_ESMART0_SCL_CTRL, Win->SclCtrl);
-    W(A, VOP_CFG_DONE, 0x00018001);
-    A->ScanShowing = FALSE;
+    UNREFERENCED_PARAMETER(A);
 }
 
-/* The window for the source mode just committed (display.c): Width x Height shown
- * with scaling How (MW_SCL_*) on the firmware's timing. The framebuffer is
- * cleared first: until the next flip or copy the window shows its top
- * left corner. The firmware's size when the window was never changed
- * writes nothing at all. FALSE if the window cannot show it (no scan-out
- * set up, HdmiHpd 3, a size scale.h refuses). PASSIVE_LEVEL, from
- * CommitVidPn, UpdateActiveVidPnPresentPath and D0. */
+void MwScanWinToFb(MW_ADAPTER *A, ULONG Mst, ULONG Cfg, ULONG Pa)
+{
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(Mst);
+    UNREFERENCED_PARAMETER(Cfg);
+    UNREFERENCED_PARAMETER(Pa);
+}
+
 BOOLEAN MwScanScale(MW_ADAPTER *A, UINT Width, UINT Height, UINT How)
 {
-    BOOLEAN native = Width == A->Fb.Width && Height == A->Fb.Height;
-    MW_SCL_WIN win;
-
-    if (native)
-        How = MW_SCL_IDENTITY;
-    if (!A->ScanReady || A->VopVa == NULL || A->Hdmi.Switch)
-        return native;
-    if (native && !A->Scaled)
-        return TRUE;
-    if (!native && A->Scaled && Width == A->ScrW && Height == A->ScrH && How == A->ScrHow)
-        return TRUE;
-    if (!MwSclWindow(Width, Height, A->Fb.Width, A->Fb.Height, How, &win)) {
-        MwLog(A, L"Fail_ScanScale", Width << 16 | (Height & 0xFFFF));
-        return FALSE;
-    }
-    /* Under CopyLock: the copy thread is not writing the framebuffer, or
-     * reading a primary of the old size, while the window changes. */
-    ExAcquireFastMutex(&A->CopyLock);
-    if (A->FbVa != NULL)
-        RtlZeroMemory(A->FbVa, A->FbSize);
-    A->ScrW = Width;
-    A->ScrH = Height;
-    A->ScrHow = How;
-    KeMemoryBarrier();
-    A->Scaled = !native;
-    WriteWindow(A, &win);
-    A->SclApplied++;
-    ExReleaseFastMutex(&A->CopyLock);
-    MwLog(A, L"Scl_Src", Width << 16 | (Height & 0xFFFF));
-    MwLog(A, L"Scl_How", How);
-    MwLog(A, L"Scl_Dst", win.W << 16 | (win.H & 0xFFFF));
-    MwLog(A, L"Scl_DstSt", win.DspSt);
-    MwLog(A, L"Scl_Factor", win.SclFactor);
-    MwLog(A, L"Scl_Ctrl", win.SclCtrl);
-    MwLog(A, L"Scl_Applied", A->SclApplied);
-    return TRUE;
+    UNREFERENCED_PARAMETER(How);
+    return Width == A->Fb.Width && Height == A->Fb.Height;
 }
 
-/* The firmware's window again, onto the framebuffer: for whatever shows
- * the framebuffer next at its own size (Basic Display after a hand-back,
- * the firmware after a restart). ScrW, ScrH and ScrHow are kept for D0.
- * Nothing if the window was never changed. PASSIVE_LEVEL. */
 void MwScanNativeWindow(MW_ADAPTER *A)
 {
-    MW_SCL_WIN win;
-
-    if (!A->ScanReady || A->VopVa == NULL || A->Hdmi.Switch || !A->Scaled)
-        return;
-    if (!MwSclWindow(A->Fb.Width, A->Fb.Height, A->Fb.Width, A->Fb.Height, MW_SCL_IDENTITY, &win))
-        return;
-    A->Scaled = FALSE;
-    WriteWindow(A, &win);
-    MwLog(A, L"Scl_Native", A->SclApplied);
+    UNREFERENCED_PARAMETER(A);
 }
 
-/* VidMm has given a primary its pages. Under MmuLock. */
+/* Map a native primary allocation's PFNs into a flat 1-level IOMMU VAU slot.
+ * Called under MmuLock. */
 void MwScanMap(MW_ADAPTER *A, MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages)
 {
     int s;
-    ULONG iova;
+    ULONG iova, baseEntry, i;
 
-    if (!A->ScanReady || !(P->Flags & MW_ALLOC_PRIMARY) || Pages > SCAN_SLOT_PAGES)
+    if (!A->ScanReady || A->ScanTables == NULL || !(P->Flags & MW_ALLOC_PRIMARY) || Pages > SCAN_SLOT_PAGES)
         return;
-    /* Only what the window is already set up for. At HdmiHpd 3 the mode can
-     * change under a primary: dxgkrnl creates and maps the primary of the
-     * new mode before CommitVidPn, while A->Fb is still the old one (board,
-     * 2026-11-22: the 2560x1440 primary refused, every flip copied). So any
-     * unpadded primary that fits a slot is entered, and MwScanWhy decides
-     * per flip whether its size is the one on the screen. */
-    if (A->Hdmi.Switch ? (P->Pitch != P->Width * 4 || P->Width == 0 || P->Height == 0)
-                       : !(P->Width == A->Fb.Width && P->Height == A->Fb.Height && P->Pitch == A->Fb.Pitch) &&
-                         !ScaledPrimary(A, P)) {
+    if (P->Width != A->Fb.Width || P->Height != A->Fb.Height || P->Pitch != A->Fb.Pitch) {
         A->ScanMismatch++;
         A->ScanLastW = P->Width;
         A->ScanLastH = P->Height;
@@ -592,18 +403,16 @@ void MwScanMap(MW_ADAPTER *A, MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages)
         return;
     }
     iova = SCAN_IOVA_BASE + (ULONG)s * SCAN_SLOT_BYTES;
-    for (ULONG i = 0; i < Pages; i++)
-        if (!Enter(A, iova + i * PAGE_SIZE, (ULONG64)Pfn[i] << PAGE_SHIFT)) {
-            A->ScanNoSlot++;
-            return;
-        }
+    baseEntry = (iova - SCAN_IOVA_BASE) >> PAGE_SHIFT;
+    for (i = 0; i < Pages; i++)
+        WritePte(A, baseEntry + i, (ULONG)Pfn[i]);
     A->ScanSlot[s] = P;
     Zap(A);
     P->ScanIova = iova;
     A->ScanMaps++;
 }
 
-/* The primary is losing its pages or going away. Under MmuLock. */
+/* Called under MmuLock when a primary is unmapped or freed. */
 void MwScanUnmap(MW_ADAPTER *A, MW_ALLOCATION *P)
 {
     ULONG iova = P->ScanIova;
@@ -612,29 +421,22 @@ void MwScanUnmap(MW_ADAPTER *A, MW_ALLOCATION *P)
         return;
     P->ScanIova = 0;
     if (A->ScanShowing)
-        A->Hdmi.ToFbFrom = 4;
-        MwScanToFb(A);          /* whichever primary it was: be safe */
-    MwScan2ToFb(A);             /* HdmiExtend's source 1 likewise; nothing without it */
-    /* The entries stay. The window moves at the next frame start, and
-     * until then the VOP2 is still reading this primary: with the entries
-     * cleared it faulted (IOMMU status 0x40b, seen when dwm.exe was ended
-     * a dozen times in a row). It reads at most one frame from pages that
-     * are no longer ours, and the next primary in the slot overwrites the
-     * entries. */
+        MwScanToFb(A);
     for (int s = 0; s < (int)A->ScanSlotCount; s++)
         if (A->ScanSlot[s] == P)
             A->ScanSlot[s] = NULL;
 }
 
-/* MW_ESCAPE_SCANOUT. PASSIVE_LEVEL.
- *   1: translation on if it is not, and flips scan out from now on
- *   0: flips are copied again; the window goes back to the framebuffer
- *   2: as 0, and translation off as well
- *   5: as 1, and at every start from now on; 4: as 0, and not at start
- *   anything else: only report */
+/* MW_ESCAPE_SCANOUT (m5test scan <mode>). PASSIVE_LEVEL.
+ *   1: enable IOMMU VAU + zero-copy DPU scan-out live
+ *   0: return Layer 0 to physical UEFI FB (fast cached copy path)
+ *   2: as 0, and disable IOMMU VAU translation
+ *   5: as 1, and persist ScanOut=1 in registry
+ *   4: as 0, and persist ScanOut=0 in registry
+ *   other: query status only */
 NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D)
 {
-    if (!A->ScanReady) {
+    if (!A->ScanReady || A->VopVa == NULL || A->ScanTables == NULL) {
         D->Status = 0xFFFFFFFFu;
         return STATUS_SUCCESS;
     }
@@ -646,50 +448,45 @@ NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D)
     ExAcquireFastMutex(&A->MmuLock);
     if (D->Mode == 1) {
         if (!A->ScanPaging) {
-            ULONG dte = Entry((ULONG64)A->ScanTablesPa.QuadPart, 1);
-            for (ULONG m = VOP_MMU0; m <= VOP_MMU1; m += VOP_MMU1 - VOP_MMU0) {
-                W(A, m + VMMU_DTE_ADDR, dte);
-                W(A, m + VMMU_COMMAND, VMMU_CMD_ZAP_CACHE);
-                W(A, m + VMMU_INT_MASK, 0);
-                /* "Workaround for iommu blocked" in Linux: bit 31. */
-                W(A, m + VMMU_AUTO_GATING, R(A, m + VMMU_AUTO_GATING) | 0x80000000u);
-            }
-            W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_ENABLE_PAGING);
-            W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_ENABLE_PAGING);
-            A->ScanPaging = WaitStatus(A, VMMU_STATUS_PAGING, VMMU_STATUS_PAGING);
+            ULONG ptPfn = (ULONG)(A->ScanTablesPa.QuadPart >> PAGE_SHIFT);
+            ULONG protPfn = (ULONG)((A->ScanTablesPa.QuadPart + SCAN_PT_BYTES) >> PAGE_SHIFT);
+            W(A, VAU_FIRST_PPN, ptPfn);
+            W(A, VAU_DEFAULT_PPN_RD, protPfn);
+            W(A, VAU_DEFAULT_PPN_WR, protPfn);
+            W(A, VAU_FIRST_VPN, SCAN_IOVA_BASE >> PAGE_SHIFT);
+            W(A, VAU_VPN_RANGE, SCAN_PT_ENTRIES - 1u);
+            W(A, VAU_PT_UPDATE_QOS, 7u);
+            W(A, VAU_INT_CLR, VAU_FAULT_MASK);
+            W(A, VAU_INT_EN, 0); /* polled in MwScanCheck, no unhandled GIC IRQ */
+            KeMemoryBarrier();
+            W(A, VAU_CFG, R(A, VAU_CFG) | VAU_CFG_ENABLE_ALL);
+            KeMemoryBarrier();
+            W(A, VAU_UPDATE, 0xFFFFFFFFu);
+            KeMemoryBarrier();
+            A->ScanPaging = (R(A, VAU_CFG) & VAU_CFG_MMU_EN) != 0;
         }
         InterlockedExchange(&A->ScanOn, A->ScanPaging ? 1 : 0);
     } else if (D->Mode == 0 || D->Mode == 2) {
         InterlockedExchange(&A->ScanOn, 0);
-        A->Hdmi.ToFbFrom = 6;
         MwScanToFb(A);
-        MwScan2ToFb(A);
         if (D->Mode == 2 && A->ScanPaging) {
             LARGE_INTEGER frames;
-            frames.QuadPart = -500000;          /* 50 ms: the window has moved */
+            frames.QuadPart = -500000LL; /* 50 ms: ensure DPU switched back to A->Fb */
             KeDelayExecutionThread(KernelMode, FALSE, &frames);
-            W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_ENABLE_STALL);
-            W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_ENABLE_STALL);
-            WaitStatus(A, VMMU_STATUS_STALL, VMMU_STATUS_STALL);
-            W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_DISABLE_PAGING);
-            W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_DISABLE_PAGING);
-            A->ScanPaging = !WaitStatus(A, VMMU_STATUS_PAGING, 0);
-            W(A, VOP_MMU0 + VMMU_COMMAND, VMMU_CMD_DISABLE_STALL);
-            W(A, VOP_MMU1 + VMMU_COMMAND, VMMU_CMD_DISABLE_STALL);
+            W(A, VAU_CFG, R(A, VAU_CFG) & ~VAU_CFG_MMU_EN);
+            KeMemoryBarrier();
+            A->ScanPaging = (R(A, VAU_CFG) & VAU_CFG_MMU_EN) != 0;
         }
     }
     D->Status = (A->ScanOn ? 1u : 0) | (A->ScanPaging ? 2u : 0) | (A->ScanShowing ? 4u : 0);
-    D->Mmu0Status = R(A, VOP_MMU0 + VMMU_STATUS);
-    D->Mmu1Status = R(A, VOP_MMU1 + VMMU_STATUS);
-    /* A fault is reported once, with its address, and then cleared so
-     * translation goes on. */
-    for (ULONG m = VOP_MMU0; m <= VOP_MMU1; m += VOP_MMU1 - VOP_MMU0)
-        if (R(A, m + VMMU_STATUS) & VMMU_STATUS_FAULT) {
-            A->ScanFaults++;
-            A->ScanFaultAddr = R(A, m + VMMU_PAGE_FAULT_ADDR);
-            W(A, m + VMMU_COMMAND, VMMU_CMD_ZAP_CACHE);
-            W(A, m + VMMU_COMMAND, VMMU_CMD_PAGE_FAULT_DONE);
-        }
+    D->Mmu0Status = R(A, VAU_CFG);
+    D->Mmu1Status = R(A, VAU_INT_RAW);
+    if ((D->Mmu1Status & VAU_FAULT_MASK) != 0) {
+        A->ScanFaults++;
+        A->ScanFaultAddr = R(A, VAU_FAULT_INV_RD);
+        W(A, VAU_INT_CLR, VAU_FAULT_MASK);
+        W(A, VAU_UPDATE, 0xFFFFFFFFu);
+    }
     D->Faults = A->ScanFaults;
     D->FaultAddr = A->ScanFaultAddr;
     D->Flips = A->ScanFlips;
@@ -702,24 +499,21 @@ NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D)
     return STATUS_SUCCESS;
 }
 
-/* The device is stopping or handing the display back: the window on the
- * framebuffer, translation off, and only then the tables freed. */
 void MwScanStop(MW_ADAPTER *A)
 {
     MW_ESCAPE_SCANOUT_DATA d = {0};
 
     if (!A->ScanReady)
         return;
-    MwScanNativeWindow(A);
     d.Mode = 2;
     MwScanSet(A, &d);
     A->ScanReady = FALSE;
     if (A->VopVa != NULL && !A->ScanPaging) {
-        MmUnmapIoSpace(A->VopVa, VOP_SIZE);
+        MmUnmapIoSpace(A->VopVa, DPU_SIZE);
         A->VopVa = NULL;
-        MmFreeContiguousMemory(A->ScanTables);
-        A->ScanTables = NULL;
+        if (A->ScanTables != NULL) {
+            MmFreeContiguousMemory(A->ScanTables);
+            A->ScanTables = NULL;
+        }
     }
-    /* If translation would not go off the tables stay: the VOP2 still
-     * reads the framebuffer through them. */
 }
