@@ -657,6 +657,7 @@ struct _MW_ADAPTER {
     volatile ULONG PerfAnswers[4];
     PKTHREAD CopyThread;
     KEVENT CopyEvent;
+    KDPC FlipKickDpc;
     FAST_MUTEX CopyLock;
     KSPIN_LOCK LiveLock;        /* LiveAllocs, LiveSerial, and Mdl going to NULL */
     LIST_ENTRY LiveAllocs;
@@ -966,6 +967,7 @@ void MwScanMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG P
 void MwScanUnmap(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D);
 void MwCommandInit(MW_ADAPTER *A);
+void MwKickCopy(MW_ADAPTER *A);
 void MwCopyForget(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc, BOOLEAN Freed);
 void MwAllocLive(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);
 void MwAllocDead(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc);

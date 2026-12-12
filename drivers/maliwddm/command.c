@@ -1049,6 +1049,8 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
                 A->FlipCopySkips++;
                 return;
             }
+            if ((P->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED)
+                MwDcCleanInvalidate(src, (SIZE_T)rp * P->Height);
             MwRotCopy(deg, A->FbVa, (long)A->Fb.Pitch, sw, sh, src, (long)rp, 0, 0, &l);
             A->RotFlipCopies++;
             A->FlipCopies++;
@@ -1062,6 +1064,12 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
     w = min(P->Width ? P->Width : sw, sw);
     h = min(P->Height ? P->Height : sh, sh);
     pitch = P->Pitch ? P->Pitch : w * 4;
+    if ((P->Flags & (MW_ALLOC_CACHED | MW_ALLOC_CPU)) == MW_ALLOC_CACHED && h > 0) {
+        SIZE_T span = (SIZE_T)h * pitch;
+        if (span > P->Size)
+            span = P->Size;
+        MwDcCleanInvalidate(src, span);
+    }
     if (pitch == A->Fb.Pitch && w * 4 == A->Fb.Pitch) {
         RtlCopyMemory(A->FbVa, src, (SIZE_T)h * pitch);
     } else {
@@ -1247,6 +1255,29 @@ static VOID VsyncExCallback(PEX_TIMER Timer, PVOID Context)
     InterlockedDecrement(&a->VsyncInCb);
 }
 
+static VOID FlipKickDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    MW_ADAPTER *a = (MW_ADAPTER *)Context;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+
+    if (a->Stopping || a->CopyThread == NULL || !a->SourceVisible)
+        return;
+    if (a->FlipSeq != a->ShownSeq && InterlockedCompareExchange(&a->CopyBusy, 1, 0) == 0)
+        KeSetEvent(&a->CopyEvent, IO_NO_INCREMENT, FALSE);
+}
+
+/* Kick CopyThread right when a flip arrives (safe from DIRQL in
+ * MwSetVidPnSourceAddress) so the copy finishes before the next vsync
+ * instead of adding an extra frame of display latency. */
+void MwKickCopy(MW_ADAPTER *A)
+{
+    if (A->Stopping || A->CopyThread == NULL || !A->SourceVisible)
+        return;
+    KeInsertQueueDpc(&A->FlipKickDpc, NULL, NULL);
+}
+
 /* Copies the current primary to the framebuffer when the vsync DPC asks,
  * and then lets the next vsync report that flip. It reads which primary
  * under CopyLock, so an allocation freed meanwhile is not touched. */
@@ -1255,10 +1286,12 @@ static VOID CopyThread(PVOID Context)
     MW_ADAPTER *a = (MW_ADAPTER *)Context;
     KAFFINITY big = (KAFFINITY)0xC0 & KeQueryActiveProcessors();
 
-    /* The Cortex-A75 big cores are 6 and 7 on the UMS9230. */
+    /* The Cortex-A75 big cores are 6 and 7 on the UMS9230. Keep priority
+     * moderate (11, below time-critical 15) so input/touch threads are not
+     * starved during swipes. */
     if (big != 0)
         KeSetSystemAffinityThreadEx(big);
-    KeSetPriorityThread(KeGetCurrentThread(), 15);
+    KeSetPriorityThread(KeGetCurrentThread(), 11);
     for (;;) {
         KeWaitForSingleObject(&a->CopyEvent, Executive, KernelMode, FALSE, NULL);
         if (a->CopyStop)
@@ -1330,6 +1363,7 @@ void MwCommandInit(MW_ADAPTER *A)
     KeInitializeSpinLock(&A->LiveLock);
     InitializeListHead(&A->LiveAllocs);
     KeInitializeEvent(&A->CopyEvent, SynchronizationEvent, FALSE);
+    KeInitializeDpc(&A->FlipKickDpc, FlipKickDpc, A);
     A->CopyStop = FALSE;
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     if (NT_SUCCESS(PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, CopyThread, A))) {
@@ -1364,6 +1398,7 @@ void MwCommandStop(MW_ADAPTER *A)
     InterlockedExchange(&A->VsyncOn, 0);
     KeCancelTimer(&A->VsyncTimer);
     VsyncExCancel(A);
+    KeRemoveQueueDpc(&A->FlipKickDpc);
     KeFlushQueuedDpcs();
     InterlockedExchange(&A->PollArmed, 0);
     /* A preemption request still waiting is not answered: dxgkrnl is

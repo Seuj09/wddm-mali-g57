@@ -1155,10 +1155,13 @@ NTSTATUS APIENTRY MwSetVidPnSourceAddress(IN_CONST_HANDLE hAdapter, const DXGKAR
             dev->CopyBytesAvoided += (ULONG64)(p->Pitch ? p->Pitch : p->Width * 4) * p->Height;
         } else if (why == MW_SCAN_WHY_OFF) {
             dev->WhyScanOff++;
+            MwKickCopy(dev);
         } else if (why == MW_SCAN_WHY_ROTATED) {
             dev->WhyRotated++;
+            MwKickCopy(dev);
         } else {
             dev->WhyNotMapped++;
+            MwKickCopy(dev);
         }
     }
     if (dev->Hdmi.Switch) {
